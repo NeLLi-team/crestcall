@@ -363,6 +363,123 @@ void test_homopolymer() {
     }
 }
 
+// `n_alt` of 30 unphased reads carry a 1 bp deletion; the others carry `rest`.
+std::vector<VariantRecord> mixture_calls(Platform plat, bool repeat, int n_alt, const std::vector<Edit>& rest, uint64_t seed) {
+    Rng rng{seed};
+    Scene sc;
+    std::string ref = random_seq(rng, 1200);
+    ref.replace(596, 14, repeat ? "TGCAAAAAAAAGCT" : "TGCATGACTGAGCT");
+    sc.ref = {"chr20", ref};
+    const Hap alt = make_hap(ref, {{599, 1, ""}}), other = make_hap(ref, rest);
+    for (int i = 0; i < 30; ++i) {
+        ReadSpec s;
+        s.start = plat == Platform::Illumina ? 505 + rng.below(50) : 50 + rng.below(200);
+        s.len = plat == Platform::Illumina ? 150 : 850;
+        s.reverse = i & 1;
+        s.qual = plat == Platform::ONT ? 25 : 35;
+        sc.add(make_read((i * 7) % 30 < n_alt ? alt : other, s, rng));
+    }
+    sc.finish(560, 650);
+    sc.region.has_homopolymer = repeat;
+    return sc.call(plat);
+}
+
+void test_homozygous_floor() {
+    std::puts("homozygous floor");
+    for (const Platform plat : {Platform::Illumina, Platform::HiFi, Platform::ONT}) {
+        for (const bool repeat : {false, true}) {
+            for (uint64_t seed = 1; seed <= 4; ++seed) {
+                const std::string tag = " platform " + std::to_string(static_cast<int>(plat)) + (repeat ? " A8" : " unique") + " seed " + std::to_string(seed);
+                const std::vector<Expected> hom = {{599, "CA", {"C"}, 1, 1}}, het = {{599, "CA", {"C"}, 0, 1}};
+                expect_calls("28 del + 2 ref stays hom" + tag, mixture_calls(plat, repeat, 28, {}, seed), hom);
+                expect_calls("28 del + 2 longer del stays hom" + tag, mixture_calls(plat, repeat, 28, {{599, 2, ""}}, seed), hom);
+                expect_calls("15 + 15 is het" + tag, mixture_calls(plat, repeat, 15, {}, seed), het);
+                expect_calls("22 del + 8 ref is het" + tag, mixture_calls(plat, repeat, 22, {}, seed), het);
+            }
+        }
+    }
+}
+
+// Every ONT read has two random errors in a 120 bp window, so no two slices match. The aligner
+// splits the 2 bp deletion into 1D 2M 1D, so no CIGAR shows it either.
+void test_length_consensus() {
+    std::puts("length-mode consensus");
+    for (uint64_t seed = 1; seed <= 10; ++seed) {
+        for (const bool phased : {true, false}) {
+            Rng rng{seed + 300};
+            std::string ref = random_seq(rng, 1200);
+            ref.replace(598, 12, "GCAAAAAAAAGC");
+            Scene sc;
+            sc.ref = {"chr20", ref};
+            const Hap wt = make_hap(ref, {});
+            for (int i = 0; i < 30; ++i) {
+                const int at = 600 + rng.below(5);
+                const bool alt = i & 1;
+                const Hap hap = alt ? make_hap(ref, {{at, 1, ""}, {at + 3, 1, ""}}) : wt;
+                ReadSpec s;
+                s.start = rng.below(200);
+                s.len = 900;
+                s.reverse = (i >> 1) & 1;
+                s.hp = phased ? static_cast<uint8_t>(1 + (i & 1)) : 0;
+                s.qual = 25;
+                BamRecord r = make_read(hap, s, rng);
+                for (const int lo : {542, 612}) {  // One error on each side of the repeat
+                    const int p = lo + rng.below(46);
+                    const auto q = static_cast<size_t>(p - r.pos - (alt && p > 610 ? 2 : 0));
+                    r.seq[q] = "ACGT"[(base_to_idx(r.seq[q]) + 1 + rng.below(3)) % 4];
+                    r.qual[q] = 15;
+                }
+                sc.add(std::move(r));
+            }
+            sc.finish(540, 660);
+            sc.region.has_homopolymer = true;
+            expect_calls(std::string("split 2 bp deletion ") + (phased ? "phased" : "unphased") + " seed " + std::to_string(seed),
+                         sc.call(Platform::ONT), {{600, "CAA", {"C"}, 0, 1}});
+        }
+    }
+}
+
+// 20 reads per haplotype over a repeat, `n1` and `n2` of them with one unit missing. With
+// `one_strand`, every read that shows the deletion is a forward read.
+std::vector<VariantRecord> phased_repeat_calls(Platform plat, bool dinucleotide, int n1, int n2, bool one_strand, uint64_t seed) {
+    Rng rng{seed + 500};
+    Scene sc;
+    std::string ref = random_seq(rng, 1200);
+    ref.replace(597, 14, dinucleotide ? "GTCACACACACAGT" : "TGCAAAAAAAAGCT");
+    sc.ref = {"chr20", ref};
+    const Hap wt = make_hap(ref, {}), del = make_hap(ref, {{dinucleotide ? 599 : 600, dinucleotide ? 2 : 1, ""}});
+    for (int i = 0; i < 40; ++i) {
+        const int k = i / 2;
+        const bool gone = (k * 7) % 20 < (i & 1 ? n2 : n1);
+        ReadSpec s;
+        s.start = 50 + rng.below(200);
+        s.len = 850;
+        s.reverse = (k & 1) && !(one_strand && gone);
+        s.hp = static_cast<uint8_t>(1 + (i & 1));
+        s.qual = plat == Platform::ONT ? 25 : 35;
+        sc.add(make_read(gone ? del : wt, s, rng));
+    }
+    sc.finish(560, 650);
+    sc.region.has_homopolymer = !dinucleotide;
+    return sc.call(plat);
+}
+
+void test_phase_concordance() {
+    std::puts("phase concordance");
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        for (const bool di : {false, true}) {
+            const std::vector<Expected> het = {di ? Expected{599, "TCA", {"T"}, 0, 1} : Expected{600, "CA", {"C"}, 0, 1}};
+            for (uint64_t seed = 1; seed <= 4; ++seed) {
+                const std::string tag = " platform " + std::to_string(static_cast<int>(plat)) + (di ? " (CA)5" : " A8") + " seed " + std::to_string(seed);
+                expect_calls("0.35 / 0.40 on both haplotypes rejected" + tag, phased_repeat_calls(plat, di, 7, 8, false, seed), {});
+                expect_calls("0.50 / 0.55 on both haplotypes rejected" + tag, phased_repeat_calls(plat, di, 10, 11, false, seed), {});
+                expect_calls("0.80 / 0.10 kept" + tag, phased_repeat_calls(plat, di, 16, 2, false, seed), het);
+                expect_calls("0.80 / 0.10 on one strand kept" + tag, phased_repeat_calls(plat, di, 16, 2, true, seed), het);
+            }
+        }
+    }
+}
+
 void test_long_read_variants() {
     std::puts("long reads");
     for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
@@ -494,11 +611,28 @@ void test_evaluation_contract() {
     check(sc.evaluate(Platform::HiFi).log_liks == ev.log_liks, "evaluation is deterministic");
 }
 
+// Length of the longest stretch around base `i` that repeats with the given period (1 or 2).
+int tract(const std::string& s, size_t i, size_t period) {
+    int best = 1;
+    for (size_t b = i + 1 - std::min(i + 1, period); b <= i; ++b) {
+        if (b + period > s.size() || (period == 2 && s[b] == s[b + 1])) continue;
+        size_t l = b, r = b + period;
+        while (l > 0 && s[l - 1] == s[l - 1 + period]) --l;
+        while (r < s.size() && s[r] == s[r - period]) ++r;
+        best = std::max(best, static_cast<int>(r - l));
+    }
+    return best;
+}
+
 // The banded, trimmed forward pass must agree with a plain full-matrix forward in double precision.
-void test_likelihoods_match_reference_forward() {
-    std::puts("likelihood oracle");
+// Once a haplotype trails the read's best by 16 nats, the fast pass may stop at an upper bound, so
+// scores are compared at that limit.
+void test_likelihoods_match_reference_forward(bool repeats) {
+    std::printf("likelihood oracle%s\n", repeats ? " in repeats" : "");
+    constexpr double kLimit = 16.0;
     Rng rng{33};
     std::string ref = random_seq(rng, 600);
+    if (repeats) ref.replace(280, 40, "GTCACACACACAGTCTGCAAAAAAAAGCTGATTTTCGTAC");  // (CA)5, A8 with the deletion, T4
     const Hap alt = make_hap(ref, {{300, 4, ""}}), wt = make_hap(ref, {});
     Scene sc;
     sc.ref = {"chr20", ref};
@@ -523,26 +657,39 @@ void test_likelihoods_match_reference_forward() {
         const bool has_del = rec.cigar.size() > 1;
         const auto beg = static_cast<size_t>(260 - rec.pos);
         const size_t len = has_del ? 81 : 85;
+        std::vector<double> full;
         for (size_t h = 0; h < ev.haplotypes.size(); ++h) {
             const std::string& hap = ev.haplotypes[h];
             const size_t m = hap.size();
-            // No repeats above 2 bp except short dinucleotides, so the gap rate is the base rate.
-            const double p = cfg.hp_gap_open_base, x = cfg.gap_extend;
+            const double x = cfg.gap_extend;
+            // Gap-open rate and same-base insertion rate per hap base; index 0 is before the first base.
+            std::vector<double> open(m + 1, cfg.hp_gap_open_base), same(m + 1, 0.25);
+            for (size_t j = 1; j <= m; ++j) {
+                const int run = tract(hap, j - 1, 1), units = tract(hap, j - 1, 2) / 2;
+                if (run > 2) open[j] = std::max(open[j], (cfg.hp_gap_open_base + cfg.hp_gap_open_slope * (run - 2)) / run);
+                if (run > 2) same[j] = 0.9;
+                if (units >= 4) open[j] = std::max(open[j], (cfg.hp_gap_open_base + cfg.hp_gap_open_slope * 0.5) / 2.0 / units);
+            }
             std::vector<std::vector<double>> M(len + 1, std::vector<double>(m + 1, 0.0)), I = M, D = M;
             M[0][0] = 1.0;
-            for (size_t j = 1; j <= m; ++j) D[0][j] = M[0][j - 1] * p + D[0][j - 1] * x;
+            for (size_t j = 1; j <= m; ++j) D[0][j] = M[0][j - 1] * open[j] + D[0][j - 1] * x;
             for (size_t i = 1; i <= len; ++i) {
                 const double eps = std::max(1e-4, std::pow(10.0, -std::min<int>(rec.qual[beg + i - 1], 40) / 10.0));
-                I[i][0] = 0.25 * (M[i - 1][0] * p + I[i - 1][0] * x);
+                I[i][0] = 0.25 * (M[i - 1][0] * open[0] + I[i - 1][0] * x);
                 for (size_t j = 1; j <= m; ++j) {
-                    const double e = rec.seq[beg + i - 1] == hap[j - 1] ? 1.0 - eps : eps / 3.0;
-                    M[i][j] = e * (M[i - 1][j - 1] * (1.0 - 2.0 * p) + (I[i - 1][j - 1] + D[i - 1][j - 1]) * (1.0 - x));
-                    I[i][j] = 0.25 * (M[i - 1][j] * p + I[i - 1][j] * x);
-                    D[i][j] = M[i][j - 1] * p + D[i][j - 1] * x;
+                    const bool hit = rec.seq[beg + i - 1] == hap[j - 1];
+                    const double e = hit ? 1.0 - eps : eps / 3.0;
+                    M[i][j] = e * (M[i - 1][j - 1] * (1.0 - 2.0 * open[j]) + (I[i - 1][j - 1] + D[i - 1][j - 1]) * (1.0 - x));
+                    I[i][j] = (hit ? same[j] : 0.25) * (M[i - 1][j] * open[j] + I[i - 1][j] * x);
+                    D[i][j] = M[i][j - 1] * open[j] + D[i][j - 1] * x;
                 }
             }
-            const double want = std::log(M[len][m] + I[len][m] + D[len][m]);
-            worst = std::max(worst, std::abs(want - ev.log_liks[r * ev.haplotypes.size() + h]));
+            full.push_back(std::log(M[len][m] + I[len][m] + D[len][m]));
+        }
+        const double limit = *std::max_element(full.begin(), full.end()) - kLimit;
+        for (size_t h = 0; h < full.size(); ++h) {
+            const double fast = ev.log_liks[r * full.size() + h];
+            worst = std::max(worst, std::abs(std::max(full[h], limit) - std::max(fast, limit)));
         }
     }
     std::printf("  max |fast - full| = %.4f nats\n", worst);
@@ -692,10 +839,14 @@ void benchmark() {
 int main() {
     test_normalize();
     test_evaluation_contract();
-    test_likelihoods_match_reference_forward();
+    test_likelihoods_match_reference_forward(false);
+    test_likelihoods_match_reference_forward(true);
     test_illumina();
     test_illumina_complex();
     test_homopolymer();
+    test_homozygous_floor();
+    test_length_consensus();
+    test_phase_concordance();
     test_long_read_variants();
     test_compound_het();
     test_strand_bias();

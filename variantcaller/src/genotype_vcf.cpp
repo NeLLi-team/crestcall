@@ -13,9 +13,10 @@ namespace {
 constexpr double kLn10Over10 = 0.23025850929940457;
 constexpr double kMinHapConf = 0.55;
 constexpr double kMaxReadLogRatio = 12.0;  // Cap on one read's evidence, in nats
-constexpr double kInformative = 0.35;      // Minimum log ratio for a read to support an allele
+constexpr double kInformative = 0.15;      // Minimum log ratio for a read to support an allele
 constexpr double kMinMeanAltMapq = 8.0;
 constexpr int kMinGq = 8;
+constexpr int kMinGqEnriched = 5;  // For indels concentrated on one haplotype
 
 inline double phred(double nats) noexcept { return nats / kLn10Over10; }
 
@@ -233,14 +234,18 @@ private:
     int n_ = 0;
 };
 
+// `hom_eps` is the chance that a read from a homozygous site shows some other allele (stutter or
+// contamination). Read likelihoods are relative to the read's best haplotype, so such a read scores 1.
+// The pair-HMM already discounts gaps in repeats. A higher rate there would count stutter twice and
+// lose unphased hets.
 double genotype_log_lik(const HaplotypeEval& eval, const ReadLikelihoods& lk, size_t a, size_t b,
-                        bool use_phase, const std::vector<double>& flip) {
+                        bool use_phase, const std::vector<double>& flip, double hom_eps) {
     const size_t H = lk.haps, R = eval.reads.size();
     LogProduct shared, o1, o2;
     for (size_t r = 0; r < R; ++r) {
         const double pa = lk.prob[r * H + a], pb = lk.prob[r * H + b];
         if (a == b) {
-            shared.mul(pa);
+            shared.mul((1.0 - hom_eps) * pa + hom_eps);
         } else if (use_phase && flip[r] > 0.0) {
             const double e = flip[r];
             const double same = (1.0 - e) * pa + e * pb, swapped = e * pa + (1.0 - e) * pb;
@@ -288,9 +293,11 @@ double fisher_two_sided(int a, int b, int c, int d) {
     return std::min(1.0, p);
 }
 
-bool strand_biased(const AlleleEvidence& alt, const AlleleEvidence& other, bool is_indel, Platform plat) {
+// Pore kinetics can skew strands at a real indel, so one that is `enriched` on a haplotype is only
+// rejected for extreme bias.
+bool strand_biased(const AlleleEvidence& alt, const AlleleEvidence& other, bool is_indel, bool enriched, Platform plat) {
     const double p = fisher_two_sided(alt.strand[0], alt.strand[1], other.strand[0], other.strand[1]);
-    for (size_t s = 0; s < 2; ++s) {
+    for (size_t s = 0; s < 2 && !(is_indel && enriched); ++s) {
         // No alt on this strand although it is well covered by other alleles.
         if (alt.strand[s] == 0 && other.strand[s] >= 6) {
             return p < (plat == Platform::ONT && is_indel ? 0.01 : 0.002);
@@ -313,6 +320,25 @@ int homopolymer_context(const RefContig& ref, int32_t pos_1based, size_t ref_len
         best = std::max(best, r - l);
     }
     return best;
+}
+
+// Length in bp of the longest dinucleotide repeat (3 or more units) touching the bases an indel
+// changes, or 0. Homopolymers do not count.
+int di_repeat_context(const RefContig& ref, int32_t pos_1based, size_t ref_len) {
+    const int32_t n = ref.length();
+    const auto at = [&](int32_t i) { return ref.seq[static_cast<size_t>(i)]; };
+    int best = 0;
+    const int32_t from = pos_1based;  // 0-based index of the base after the anchor
+    for (const int32_t p : {from, from + static_cast<int32_t>(ref_len) - 1}) {
+        for (int32_t l : {p - 1, p}) {  // Both pairs that contain p
+            if (l < 0 || l + 1 >= n || at(l) == at(l + 1)) continue;
+            int32_t r = l + 2;
+            while (l > 0 && at(l - 1) == at(l + 1)) --l;
+            while (r < n && at(r) == at(r - 2)) ++r;
+            best = std::max(best, (r - l) / 2 * 2);
+        }
+    }
+    return best >= 6 ? best : 0;
 }
 
 // One output site: the events that make up each alt allele.
@@ -418,7 +444,7 @@ std::vector<VariantRecord> call_region_variants(const RefContig& ref, const Acti
     for (size_t a = 0; a < H; ++a) {
         for (size_t b = a; b < H; ++b) {
             gts.push_back({static_cast<int>(a), static_cast<int>(b),
-                           genotype_log_lik(eval, lk, a, b, use_phase, flip) + log_prior(a, b)});
+                           genotype_log_lik(eval, lk, a, b, use_phase, flip, cfg.hom_error_floor) + log_prior(a, b)});
         }
     }
     const Genotype best = *std::max_element(gts.begin(), gts.end(), [](const Genotype& x, const Genotype& y) {
@@ -541,8 +567,8 @@ std::vector<VariantRecord> call_region_variants(const RefContig& ref, const Acti
         v.ad = {ev[0].count, ev[1].count, ev[2].count};
 
         const bool is_indel = std::any_of(v.alts.begin(), v.alts.end(), [&](const std::string& a) { return a.size() != v.ref.size(); });
-        bool keep = v.qual >= (is_indel ? cfg.min_indel_qual : cfg.min_snp_qual) && v.gq >= kMinGq;
-        const bool phased_site = hp_reads[1] >= 3 && hp_reads[2] >= 3;
+        bool keep = true;
+        const bool phased_site = hp_reads[1] >= 4 && hp_reads[2] >= 4;
         for (size_t k = 1; keep && k <= n_alt; ++k) {
             const AlleleEvidence& alt = ev[k];
             AlleleEvidence other;
@@ -557,14 +583,23 @@ std::vector<VariantRecord> call_region_variants(const RefContig& ref, const Acti
                 return n > 0 ? static_cast<double>(alt.hp[h]) / n : 0.0;
             };
             const double f1 = hp_frac(1), f2 = hp_frac(2);
-            const bool enriched = phased_site && std::max(f1, f2) >= 0.6 && std::abs(f1 - f2) >= 0.4;
+            const bool enriched = phased_site && std::max(f1, f2) >= 0.55 && std::abs(f1 - f2) >= 0.35;
             const double af = static_cast<double>(alt.count) / std::max(1, v.dp);
-            const double min_af = (is_indel ? cfg.min_indel_af : cfg.min_snp_af) * (enriched ? 0.7 : 1.0);
-            keep = alt.count >= (is_indel ? cfg.min_indel_reads : cfg.min_alt_reads) && af >= min_af &&
-                   alt.mapq_sum >= kMinMeanAltMapq * alt.count && !strand_biased(alt, other, is_indel, plat);
+            const double min_af = (is_indel ? cfg.min_indel_af : cfg.min_snp_af) * (enriched ? 0.65 : 1.0);
+            const double min_qual = (is_indel ? cfg.min_indel_qual : cfg.min_snp_qual) * (enriched ? 0.70 : 1.0);
+            keep = v.qual >= min_qual && v.gq >= (is_indel && enriched ? kMinGqEnriched : kMinGq) &&
+                   alt.count >= (is_indel ? cfg.min_indel_reads : cfg.min_alt_reads) && af >= min_af &&
+                   alt.mapq_sum >= kMinMeanAltMapq * alt.count && !strand_biased(alt, other, is_indel, enriched, plat);
             // Stutter in a homopolymer hits both haplotypes alike; a real het indel does not.
             if (keep && use_phase && is_indel && phased_site && std::max(f1, f2) < 0.45 && std::abs(f1 - f2) < 0.25 &&
                 homopolymer_context(ref, v.pos_1based, v.ref.size()) >= 5) {
+                keep = false;
+            }
+            // The same holds for a het call at higher stutter rates in any short repeat.
+            if (keep && use_phase && is_indel && phased_site && v.gt0 == 0 && v.gt1 == 1 &&
+                std::max(f1, f2) < 0.72 && std::abs(f1 - f2) < 0.22 &&
+                (homopolymer_context(ref, v.pos_1based, v.ref.size()) >= 4 ||
+                 di_repeat_context(ref, v.pos_1based, v.ref.size()) >= 6)) {
                 keep = false;
             }
         }

@@ -223,6 +223,65 @@ void add_exact_slices(const TileReads& tile, const std::vector<Slice>& slices, C
     }
 }
 
+// Source D: per phase group (0 = unphased), the columnwise consensus of the spanning slices that
+// share a modal length. Slices of equal length line up apart from substitutions, so the vote removes
+// random base errors and does not depend on how the aligner split an indel.
+void add_length_consensus(const TileReads& tile, const std::vector<Slice>& slices, std::string_view ref_win,
+                          CandidatePool& pool) {
+    struct LengthCount {
+        int32_t len;
+        int count;
+    };
+    std::vector<LengthCount> lengths;
+    std::vector<std::array<int, 4>> votes;
+    std::string consensus;
+    for (int group = 0; group < 3; ++group) {
+        const auto member = [&](const Slice& s) {
+            const int hp = tile.reads[s.tile_idx].hap_tag;
+            return s.spans() && (hp <= 2 ? hp : 0) == group;
+        };
+        lengths.clear();
+        int total = 0;
+        for (const Slice& s : slices) {
+            if (!member(s)) continue;
+            ++total;
+            const auto it = std::find_if(lengths.begin(), lengths.end(), [&](const LengthCount& c) { return c.len == s.len(); });
+            if (it == lengths.end()) {
+                lengths.push_back({s.len(), 1});
+            } else {
+                ++it->count;
+            }
+        }
+        std::sort(lengths.begin(), lengths.end(), [](const LengthCount& a, const LengthCount& b) {
+            return a.count != b.count ? a.count > b.count : a.len < b.len;
+        });
+        for (size_t k = 0; k < std::min<size_t>(2, lengths.size()); ++k) {
+            const auto [len, count] = lengths[k];
+            if (count < 2 || (k == 1 && group != 0 && count < 0.25 * total)) break;
+            votes.assign(static_cast<size_t>(len), {0, 0, 0, 0});
+            for (const Slice& s : slices) {
+                if (!member(s) || s.len() != len) continue;
+                const BamRecord& r = tile.reads[s.tile_idx];
+                for (size_t i = 0; i < votes.size(); ++i) {
+                    const size_t q = static_cast<size_t>(s.qbeg) + i;
+                    const int b = base_to_idx(r.seq[q]);
+                    if (b < 4) votes[i][static_cast<size_t>(b)] += r.qual[q] + 1;
+                }
+            }
+            consensus.resize(votes.size());
+            for (size_t i = 0; i < votes.size(); ++i) {
+                const auto top = std::max_element(votes[i].begin(), votes[i].end());
+                consensus[i] = *top > 0 ? idx_to_base(static_cast<int>(top - votes[i].begin())) : 'N';
+                // Columns match reference positions only when the length is unchanged.
+                if (votes.size() != ref_win.size()) continue;
+                const int rb = base_to_idx(ref_win[i]);
+                if (rb < 4 && votes[i][static_cast<size_t>(rb)] == *top) consensus[i] = ref_win[i];
+            }
+            pool.add(consensus, count + 2.0);
+        }
+    }
+}
+
 // Source C: alleles read off the CIGARs, left-aligned within the window.
 enum AlleleType : uint8_t { kIns = 0, kDel = 1, kSnp = 2 };
 
@@ -254,8 +313,8 @@ public:
         for (Allele& a : alleles_) {
             const auto p = static_cast<size_t>(a.pos);
             const int depth = cover_[0][p] + cover_[1][p] + cover_[2][p];
-            a.strong = a.count >= 2 && a.count >= 0.10 * depth;
-            for (size_t h = 1; h <= 2; ++h) a.strong |= a.hp[h] >= 2 && a.hp[h] >= 0.25 * cover_[h][p];
+            a.strong = a.count >= 2 && a.count >= 0.08 * depth;
+            for (size_t h = 1; h <= 2; ++h) a.strong |= a.hp[h] >= 2 && a.hp[h] >= 0.20 * cover_[h][p];
         }
     }
 
@@ -291,7 +350,8 @@ public:
             if (a.reads >= 2) pool.add(splice(a.ids), a.score);
         }
 
-        // Majority consensus per phase group, and over all reads.
+        // Consensus per phase group, and over all reads. Within a phase group, a third of the reads is
+        // enough for the leading allele at a position, because stutter splits the support of a real indel.
         for (size_t group = 0; group < 3; ++group) {
             cur.clear();
             int best_cover = 0;
@@ -300,7 +360,7 @@ public:
                 const auto p = static_cast<size_t>(a.pos);
                 const int n = group == 0 ? a.count : a.hp[group];
                 const int d = group == 0 ? cover_[0][p] + cover_[1][p] + cover_[2][p] : cover_[group][p];
-                if (d >= 3 && 2 * n > d) {
+                if (d >= 3 && (2 * n > d || (group > 0 && 3 * n >= d && leads(id, group)))) {
                     cur.push_back(id);
                     best_cover = std::max(best_cover, d);
                 }
@@ -312,6 +372,17 @@ public:
     }
 
 private:
+    // True when no other allele at the same position has more support in the phase group. Ties go to
+    // the allele seen first, so that two competing alleles are never spliced together.
+    bool leads(int id, size_t group) const {
+        const Allele& a = alleles_[static_cast<size_t>(id)];
+        for (int o = head_[static_cast<size_t>(a.pos)]; o >= 0; o = alleles_[static_cast<size_t>(o)].next) {
+            const int n = alleles_[static_cast<size_t>(o)].hp[group];
+            if (n > a.hp[group] || (n == a.hp[group] && o < id)) return false;
+        }
+        return true;
+    }
+
     void record(Allele a, size_t hp) {
         int id = head_[static_cast<size_t>(a.pos)];
         while (id >= 0) {
@@ -972,6 +1043,7 @@ HaplotypeEval evaluate_active_region(const RefContig& ref, const TileReads& tile
 
     CandidatePool pool(ref_win);
     add_exact_slices(tile, slices, pool);
+    if (plat != Platform::Illumina) add_length_consensus(tile, slices, ref_win, pool);
     AlleleTable(tile, region, ref_win, slices, cfg).add_candidates(slices, pool);
     // Long reads span the window, so the graph only adds value for clipped or unexplained evidence.
     if (plat == Platform::Illumina || region.has_softclip || pool.empty()) {
