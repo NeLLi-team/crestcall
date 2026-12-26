@@ -394,7 +394,9 @@ void test_homozygous_floor() {
                 const std::vector<Expected> hom = {{599, "CA", {"C"}, 1, 1}}, het = {{599, "CA", {"C"}, 0, 1}};
                 expect_calls("28 del + 2 ref stays hom" + tag, mixture_calls(plat, repeat, 28, {}, seed), hom);
                 expect_calls("28 del + 2 longer del stays hom" + tag, mixture_calls(plat, repeat, 28, {{599, 2, ""}}, seed), hom);
-                expect_calls("15 + 15 is het" + tag, mixture_calls(plat, repeat, 15, {}, seed), het);
+                // ONT reads often lose a base of an A8, so an unphased het needs more than half of them.
+                const int half = plat == Platform::ONT && repeat ? 17 : 15;
+                expect_calls("about half del is het" + tag, mixture_calls(plat, repeat, half, {}, seed), het);
                 expect_calls("22 del + 8 ref is het" + tag, mixture_calls(plat, repeat, 22, {}, seed), het);
             }
         }
@@ -521,6 +523,120 @@ Scene tract_scene(Platform plat, const std::array<TractCounts, 3>& per_hp, bool 
     return sc;
 }
 
+// Log-likelihood of an A12 read with one base gone, minus that of a read with one base extra, both
+// against the A12 reference haplotype.
+double shortening_preference(Platform plat) {
+    Rng rng{91};
+    Scene sc;
+    std::string ref = random_seq(rng, 1200);
+    ref.replace(598, 16, "GC" + std::string(12, 'A') + "CG");
+    sc.ref = {"chr20", ref};
+    const std::array<Hap, 3> haps = {make_hap(ref, {}), make_hap(ref, {{600, 1, ""}}), make_hap(ref, {{600, 0, "A"}})};
+    for (int i = 0; i < 30; ++i) {
+        ReadSpec s;
+        s.start = 50 + rng.below(200);
+        s.len = 850;
+        s.reverse = i & 1;
+        s.qual = 25;
+        sc.add(make_read(haps[static_cast<size_t>(i % 3)], s, rng));
+    }
+    sc.finish(560, 660);
+    sc.region.has_homopolymer = true;
+    const HaplotypeEval ev = sc.evaluate(plat);
+    std::array<double, 3> ll{0.0, 0.0, 0.0};
+    for (size_t r = 0; r < ev.reads.size(); ++r) ll[ev.reads[r].tile_read_idx % 3] = ev.log_liks[r * ev.haplotypes.size()];
+    check(ev.reads.size() == 30 && ll[1] < ll[0] && ll[2] < ll[0], "both length errors cost likelihood");
+    return ll[1] - ll[2];
+}
+
+void test_homopolymer_gap_asymmetry() {
+    std::puts("homopolymer gap asymmetry");
+    const double ont = shortening_preference(Platform::ONT);
+    std::printf("  log P(-1 read) - log P(+1 read): ont %.3f", ont);
+    // At 12 bases the open rates differ by 1.85^1.5, or 0.92 nats. The inserted base's own emission
+    // probability of 0.9 adds 0.1 nats on every platform.
+    check(std::abs(ont - 1.03) < 0.1, "ONT prefers a shortened A12, got " + std::to_string(ont));
+    for (const Platform plat : {Platform::Illumina, Platform::HiFi}) {
+        const double x = shortening_preference(plat);
+        std::printf(", platform %d %.3f", static_cast<int>(plat), x);
+        check(std::abs(x - 0.105) < 0.1, "A12 gaps are symmetric on platform " + std::to_string(static_cast<int>(plat)) + ", got " + std::to_string(x));
+    }
+    std::puts("");
+}
+
+// Reads that share a haplotype tag and their log-likelihood under each haplotype.
+struct ReadGroup {
+    uint8_t hp;
+    int count;
+    std::vector<double> ll;
+};
+
+// Calls on hand-made likelihoods. Haplotype h has h bases missing from an A8 tract.
+std::vector<VariantRecord> calls_from_likelihoods(Platform plat, const std::vector<ReadGroup>& groups) {
+    Rng rng{17};
+    Scene sc;
+    std::string ref = random_seq(rng, 400);
+    ref.replace(198, 12, "GCAAAAAAAACG");
+    sc.ref = {"chr20", ref};
+    sc.finish(160, 250);
+    sc.region.has_homopolymer = true;
+    HaplotypeEval ev;
+    for (size_t h = 0; h < groups[0].ll.size(); ++h) {
+        ev.haplotypes.push_back(ref.substr(160, 40) + std::string(8 - h, 'A') + ref.substr(208, 42));
+    }
+    for (const ReadGroup& g : groups) {
+        for (int i = 0; i < g.count; ++i) {
+            ReadEvalMeta m;
+            m.tile_read_idx = static_cast<uint32_t>(ev.reads.size());
+            m.mapq = 60;
+            m.hap_tag = g.hp;
+            m.hap_conf = 0.95f;
+            m.is_reverse = i & 1;
+            m.spans_region = true;
+            ev.reads.push_back(m);
+            ev.log_liks.insert(ev.log_liks.end(), g.ll.begin(), g.ll.end());
+        }
+    }
+    ev.total_depth = static_cast<int32_t>(ev.reads.size());
+    return call_region_variants(sc.ref, sc.region, ev, plat, default_config(plat));
+}
+
+void test_phase_loopholes() {
+    std::puts("phase loopholes");
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        const std::string tag = " platform " + std::to_string(static_cast<int>(plat));
+        // HP2's deletion reads are weak, so the best genotype is 0/1 although both haplotypes show
+        // the deletion equally often.
+        expect_calls("0.75 / 0.70 het rejected" + tag,
+                     calls_from_likelihoods(plat, {{1, 15, {-6, 0}}, {1, 5, {0, -6}}, {2, 14, {-0.2, 0}}, {2, 6, {0, -6}}}), {});
+        expect_calls("0.75 / 0.10 het kept" + tag,
+                     calls_from_likelihoods(plat, {{1, 15, {-6, 0}}, {1, 5, {0, -6}}, {2, 2, {-0.2, 0}}, {2, 18, {0, -6}}}),
+                     {{200, "CA", {"C"}, 0, 1}});
+        for (uint64_t seed = 1; seed <= 4; ++seed) {
+            const std::string at = tag + " seed " + std::to_string(seed);
+            expect_calls("0.60 / 0.60 hom rejected" + at, phased_repeat_calls(plat, false, 12, 12, false, seed), {});
+            expect_calls("0.90 / 0.85 hom kept" + at, phased_repeat_calls(plat, false, 18, 17, false, seed), {{600, "CA", {"C"}, 1, 1}});
+            expect_calls("-9 against -8 without reference reads stays hom" + at,
+                         tract_scene(plat, {{{}, {{9, 8}, {8, 5}}, {{9, 8}, {8, 5}}}}, false, seed).call(plat),
+                         {{600, "C" + std::string(9, 'A'), {"C"}, 1, 1}});
+        }
+    }
+}
+
+// Doubt between two deletion lengths is only forgiven at a homozygous site with few reference reads.
+void test_genotype_quality_filter() {
+    std::puts("genotype quality filter");
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        const std::string tag = " platform " + std::to_string(static_cast<int>(plat));
+        const std::vector<double> ref{0, -8, -8}, either{-8, 0, -0.05};
+        expect_calls("het of unclear length rejected" + tag, calls_from_likelihoods(plat, {{1, 12, either}, {2, 12, ref}}), {});
+        expect_calls("hom of unclear length kept" + tag, calls_from_likelihoods(plat, {{1, 12, either}, {2, 12, either}}),
+                     {{200, "CA", {"C"}, 1, 1}});
+        expect_calls("hom of unclear length with 25% reference reads rejected" + tag,
+                     calls_from_likelihoods(plat, {{1, 9, either}, {1, 3, ref}, {2, 9, either}, {2, 3, ref}}), {});
+    }
+}
+
 void test_phased_haploid_genotypes() {
     std::puts("phased haploid genotypes");
     const std::string a9(9, 'A');
@@ -558,8 +674,10 @@ void test_competing_homopolymer_lengths() {
     for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
         for (uint64_t seed = 1; seed <= 6; ++seed) {
             const std::string tag = " platform " + std::to_string(static_cast<int>(plat)) + " seed " + std::to_string(seed);
-            const auto got = tract_scene(plat, {{{}, {{9, 7}, {8, 6}}, {{9, 6}, {8, 6}}}}, false, seed).call(plat);
-            expect_calls("13 x -9 and 12 x -8 is hom -9" + tag, got, {{600, "C" + std::string(9, 'A'), {"C"}, 1, 1}});
+            // A -9 read of a -8 allele is the likelier ONT error, so -9 needs a clearer majority there.
+            const int minor = plat == Platform::ONT ? 5 : 6;
+            const auto got = tract_scene(plat, {{{}, {{9, 7}, {8, 6}}, {{9, 6}, {8, minor}}}}, false, seed).call(plat);
+            expect_calls("a narrow majority of -9 over -8 is hom -9" + tag, got, {{600, "C" + std::string(9, 'A'), {"C"}, 1, 1}});
             check(got.size() == 1 && got[0].qual >= 100.0 && got[0].gq < 8 && got[0].ad[0] == 0,
                   "high QUAL, honest low GQ, no reference reads" + tag + " got " + show(got));
         }
@@ -733,8 +851,8 @@ int tract(const std::string& s, size_t i, size_t period) {
 // The banded, trimmed forward pass must agree with a plain full-matrix forward in double precision.
 // Once a haplotype trails the read's best by 16 nats, the fast pass may stop at an upper bound, so
 // scores are compared at that limit.
-void test_likelihoods_match_reference_forward(bool repeats) {
-    std::printf("likelihood oracle%s\n", repeats ? " in repeats" : "");
+void test_likelihoods_match_reference_forward(Platform plat, bool repeats) {
+    std::printf("likelihood oracle platform %d%s\n", static_cast<int>(plat), repeats ? " in repeats" : "");
     constexpr double kLimit = 16.0;
     Rng rng{33};
     std::string ref = random_seq(rng, 600);
@@ -752,7 +870,6 @@ void test_likelihoods_match_reference_forward(bool repeats) {
         sc.add(make_read((i & 2) ? alt : wt, s, rng));
     }
     sc.finish(260, 345);
-    const Platform plat = Platform::HiFi;
     const CallConfig cfg = default_config(plat);
     const HaplotypeEval ev = sc.evaluate(plat);
     check(ev.haplotypes.size() >= 2, "alternative haplotype found");
@@ -768,26 +885,32 @@ void test_likelihoods_match_reference_forward(bool repeats) {
             const std::string& hap = ev.haplotypes[h];
             const size_t m = hap.size();
             const double x = cfg.gap_extend;
-            // Gap-open rate and same-base insertion rate per hap base; index 0 is before the first base.
-            std::vector<double> open(m + 1, cfg.hp_gap_open_base), same(m + 1, 0.25);
+            // Gap-open rates and same-base insertion rate per hap base; index 0 is before the first base.
+            std::vector<double> ins(m + 1, cfg.hp_gap_open_base), del = ins, same(m + 1, 0.25);
             for (size_t j = 1; j <= m; ++j) {
                 const int run = tract(hap, j - 1, 1), units = tract(hap, j - 1, 2) / 2;
-                if (run > 2) open[j] = std::max(open[j], (cfg.hp_gap_open_base + cfg.hp_gap_open_slope * (run - 2)) / run);
+                // Nanopore reads shorten long homopolymers more often than they lengthen them.
+                const double asym = plat == Platform::ONT && run >= 5 ? std::min(1.85, 1.0 + 0.14 * (run - 4)) : 1.0;
+                const double tract_rate = cfg.hp_gap_open_base + cfg.hp_gap_open_slope * (run - 2);
+                if (run > 2) ins[j] = std::max(ins[j], tract_rate / std::sqrt(asym) / run);
+                if (run > 2) del[j] = std::max(del[j], tract_rate * asym / run);
                 if (run > 2) same[j] = 0.9;
-                if (units >= 4) open[j] = std::max(open[j], (cfg.hp_gap_open_base + cfg.hp_gap_open_slope * 0.5) / 2.0 / units);
+                const double di_rate = units >= 4 ? (cfg.hp_gap_open_base + cfg.hp_gap_open_slope * 0.5) / 2.0 / units : 0.0;
+                ins[j] = std::max(ins[j], di_rate);
+                del[j] = std::max(del[j], di_rate);
             }
             std::vector<std::vector<double>> M(len + 1, std::vector<double>(m + 1, 0.0)), I = M, D = M;
             M[0][0] = 1.0;
-            for (size_t j = 1; j <= m; ++j) D[0][j] = M[0][j - 1] * open[j] + D[0][j - 1] * x;
+            for (size_t j = 1; j <= m; ++j) D[0][j] = M[0][j - 1] * del[j] + D[0][j - 1] * x;
             for (size_t i = 1; i <= len; ++i) {
                 const double eps = std::max(1e-4, std::pow(10.0, -std::min<int>(rec.qual[beg + i - 1], 40) / 10.0));
-                I[i][0] = 0.25 * (M[i - 1][0] * open[0] + I[i - 1][0] * x);
+                I[i][0] = 0.25 * (M[i - 1][0] * ins[0] + I[i - 1][0] * x);
                 for (size_t j = 1; j <= m; ++j) {
                     const bool hit = rec.seq[beg + i - 1] == hap[j - 1];
                     const double e = hit ? 1.0 - eps : eps / 3.0;
-                    M[i][j] = e * (M[i - 1][j - 1] * (1.0 - 2.0 * open[j]) + (I[i - 1][j - 1] + D[i - 1][j - 1]) * (1.0 - x));
-                    I[i][j] = (hit ? same[j] : 0.25) * (M[i - 1][j] * open[j] + I[i - 1][j] * x);
-                    D[i][j] = M[i][j - 1] * open[j] + D[i][j - 1] * x;
+                    M[i][j] = e * (M[i - 1][j - 1] * (1.0 - ins[j] - del[j]) + (I[i - 1][j - 1] + D[i - 1][j - 1]) * (1.0 - x));
+                    I[i][j] = (hit ? same[j] : 0.25) * (M[i - 1][j] * ins[j] + I[i - 1][j] * x);
+                    D[i][j] = M[i][j - 1] * del[j] + D[i][j - 1] * x;
                 }
             }
             full.push_back(std::log(M[len][m] + I[len][m] + D[len][m]));
@@ -837,6 +960,20 @@ void test_normalize() {
     check(!run(3, "C", {"C"}).is_pass, "alt equal to ref flagged");
     check(!run(3, "C", {"G", "G"}).is_pass, "duplicate alts flagged");
     check(!run(26, "TT", {"T"}).is_pass, "allele past the contig end flagged");
+
+    const RefContig gap{"g", "ACGTNNNNNNAACGT"};
+    const auto passes = [&](int pos, std::string r, std::string alt) {
+        VariantRecord v;
+        v.pos_1based = pos;
+        v.ref = std::move(r);
+        v.alts = {std::move(alt)};
+        normalize_variant(gap, v);
+        return v.is_pass;
+    };
+    check(!passes(5, "NNNNNN", "N"), "pure-N deletion flagged");
+    check(!passes(4, "TNNNNNN", "T"), "anchored N-run deletion flagged");
+    check(!passes(11, "AA", "A"), "deletion that shifts onto an N anchor flagged");
+    check(passes(13, "CG", "C"), "deletion of known bases next to a gap kept");
 }
 
 void test_edges() {
@@ -947,14 +1084,19 @@ void benchmark() {
 int main() {
     test_normalize();
     test_evaluation_contract();
-    test_likelihoods_match_reference_forward(false);
-    test_likelihoods_match_reference_forward(true);
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        test_likelihoods_match_reference_forward(plat, false);
+        test_likelihoods_match_reference_forward(plat, true);
+    }
+    test_homopolymer_gap_asymmetry();
     test_illumina();
     test_illumina_complex();
     test_homopolymer();
     test_homozygous_floor();
     test_length_consensus();
     test_phase_concordance();
+    test_phase_loopholes();
+    test_genotype_quality_filter();
     test_phased_haploid_genotypes();
     test_competing_homopolymer_lengths();
     test_median_and_pooled_consensus();

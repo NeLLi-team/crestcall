@@ -732,7 +732,8 @@ inline float log_add(float a, float b) noexcept {
 struct HapModel {
     std::string_view seq;
     // Index j describes hap base j - 1; index 0 is the state before the first base.
-    std::vector<float> open;      // log P(open a gap at the base)
+    std::vector<float> open_ins;  // log P(M -> I): the read gains a base after this one
+    std::vector<float> open_del;  // log P(M -> D): the read lacks this base
     std::vector<float> match;     // log P(no gap at the base)
     std::vector<float> stutter;   // log P(inserted base | it repeats this base), else log 0.25
     std::vector<double> cum_match;
@@ -740,8 +741,9 @@ struct HapModel {
 };
 
 // The configured gap-open rate describes a whole repeat tract. It is spread over the tract's bases,
-// because the forward sum adds up every equivalent gap placement inside it.
-HapModel build_hap_model(std::string_view hap, const CallConfig& cfg) {
+// because the forward sum adds up every equivalent gap placement inside it. Nanopore basecalls
+// shorten long homopolymers more often than they lengthen them, and more so with length.
+HapModel build_hap_model(std::string_view hap, Platform plat, const CallConfig& cfg) {
     const auto n = static_cast<int>(hap.size());
     std::vector<int> hp(hap.size()), di(hap.size(), 1);
     for (int i = 0; i < n;) {
@@ -763,24 +765,36 @@ HapModel build_hap_model(std::string_view hap, const CallConfig& cfg) {
     const auto rate = [](double p) { return std::clamp(p, 1e-5, 0.25); };
     const double base = rate(cfg.hp_gap_open_base);
     const size_t width = hap.size() + 1;
-    m.open.assign(width, static_cast<float>(std::log(base)));
+    m.open_ins.assign(width, static_cast<float>(std::log(base)));
+    m.open_del = m.open_ins;
     m.match.assign(width, static_cast<float>(std::log1p(-2.0 * base)));
     m.stutter.assign(width, static_cast<float>(std::log(0.25)));
     m.cum_match.assign(width, 0.0);
     for (int j = 1; j <= n; ++j) {
         const auto x = static_cast<size_t>(j);
         const int h = hp[x - 1], d = di[x - 1];
-        double p = base;
-        if (h > 2) p = std::max(p, rate(cfg.hp_gap_open_base + cfg.hp_gap_open_slope * (h - 2)) / h);
-        if (d >= 4) p = std::max(p, rate(cfg.hp_gap_open_base + cfg.hp_gap_open_slope * 0.5) / 2.0 / d);
-        if (p != base) {
-            m.open[x] = static_cast<float>(std::log(p));
-            m.match[x] = static_cast<float>(std::log1p(-2.0 * p));
+        double p_ins = base, p_del = base;
+        if (h > 2) {
+            const double p_tract = cfg.hp_gap_open_base + cfg.hp_gap_open_slope * (h - 2);
+            const double asym = plat == Platform::ONT && h >= 5 ? std::min(1.85, 1.0 + 0.14 * (h - 4)) : 1.0;
+            p_ins = std::max(base, rate(p_tract / std::sqrt(asym)) / h);
+            p_del = std::max(base, rate(p_tract * asym) / h);
+        }
+        if (d >= 4) {
+            const double p = rate(cfg.hp_gap_open_base + cfg.hp_gap_open_slope * 0.5) / 2.0 / d;
+            p_ins = std::max(p_ins, p);
+            p_del = std::max(p_del, p);
+        }
+        if (p_ins != base || p_del != base) {
+            m.open_ins[x] = static_cast<float>(std::log(p_ins));
+            m.open_del[x] = static_cast<float>(std::log(p_del));
+            m.match[x] = static_cast<float>(std::log1p(-(p_ins + p_del)));
         }
         if (h >= 3) m.stutter[x] = static_cast<float>(std::log(0.9));
         m.cum_match[x] = m.cum_match[x - 1] + m.match[x];
     }
-    m.max_open = *std::max_element(m.open.begin(), m.open.end());
+    m.max_open = std::max(*std::max_element(m.open_ins.begin(), m.open_ins.end()),
+                          *std::max_element(m.open_del.begin(), m.open_del.end()));
     return m;
 }
 
@@ -955,7 +969,8 @@ private:
     // dropped. kPrune exceeds the genotyper's 12-nat cap on one read's evidence.
     // Gap states take the better of "open" and "extend" instead of their sum: the two arrive from
     // different diagonals, so one always dominates. Equivalent gap placements merge, and are
-    // summed, in the match state.
+    // summed, in the match state. That is too coarse where deletions have a raised rate, so the
+    // deletion state is summed there.
     double forward(const ReadModel& rm, int q0, int n, const HapModel& hm, int h0, int m, int d_lo,
                    int d_hi, bool anchor_l, bool anchor_r, float stop_below) {
         const auto width = static_cast<size_t>(m) + 3;
@@ -965,15 +980,20 @@ private:
         Cell* cur = prev + width;
         constexpr Cell kDead{kNegInf, kNegInf, kNegInf};
         const char* t = hm.seq.data() + h0 - 1;
-        const float* open = hm.open.data() + h0;
+        const float* open_ins = hm.open_ins.data() + h0;
+        const float* open_del = hm.open_del.data() + h0;
         const float* stay = hm.match.data() + h0;
         const float* stut = hm.stutter.data() + h0;
+        const auto enter_del = [&](const Cell& from, int j) {
+            const float opened = from.m + open_del[j], extended = from.d + ext_;
+            return open_del[j] > open_ins[j] ? log_add(opened, extended) : std::max(opened, extended);
+        };
 
         int lo = 0, hi = 0;
         if (anchor_l) {
             prev[0] = {0.0f, kNegInf, kNegInf};
             for (const int lim = std::min(m, d_hi); hi < lim; ++hi) {
-                const float d = std::max(prev[hi].m + open[hi + 1], prev[hi].d + ext_);
+                const float d = enter_del(prev[hi], hi + 1);
                 if (d < -kPrune) break;
                 prev[hi + 1] = {kNegInf, kNegInf, d};
             }
@@ -997,7 +1017,7 @@ private:
             cur[lo - 1] = kDead;
             int j = lo;
             if (j == 0) {
-                cur[0] = {kNegInf, std::max(prev[0].m + open[0], prev[0].i + ext_) + kLogQuarter, kNegInf};
+                cur[0] = {kNegInf, std::max(prev[0].m + open_ins[0], prev[0].i + ext_) + kLogQuarter, kNegInf};
                 top = cur[0].i;
                 ++j;
             }
@@ -1007,14 +1027,14 @@ private:
                 const float e = same ? hit : (t[j] == 'N' ? kLogQuarter : miss);
                 Cell& z = cur[j];
                 z.m = e + log_add(diag.m + stay[j], std::max(diag.i, diag.d) + close_);
-                z.i = (same ? stut[j] : kLogQuarter) + std::max(up.m + open[j], up.i + ext_);
-                z.d = std::max(left.m + open[j], left.d + ext_);
+                z.i = (same ? stut[j] : kLogQuarter) + std::max(up.m + open_ins[j], up.i + ext_);
+                z.d = enter_del(left, j);
                 top = std::max(top, std::max(z.m, z.i));
             }
             if (top < stop_below) return top;
             const float floor = top - kPrune;
             for (hi = last; hi < lim; ++hi) {  // Deletions may run past the diagonal frontier
-                const float d = std::max(cur[hi].m + open[hi + 1], cur[hi].d + ext_);
+                const float d = enter_del(cur[hi], hi + 1);
                 if (d < floor) break;
                 cur[hi + 1] = {kNegInf, kNegInf, d};
             }
@@ -1070,7 +1090,7 @@ HaplotypeEval evaluate_active_region(const RefContig& ref, const TileReads& tile
 
     std::vector<HapModel> haps;
     haps.reserve(eval.haplotypes.size());
-    for (const std::string& h : eval.haplotypes) haps.push_back(build_hap_model(h, cfg));
+    for (const std::string& h : eval.haplotypes) haps.push_back(build_hap_model(h, plat, cfg));
 
     PairHmm hmm(plat, cfg);
     ReadModel rm;
