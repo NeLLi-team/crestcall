@@ -2,6 +2,7 @@
 #include "common.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -480,6 +481,111 @@ void test_phase_concordance() {
     }
 }
 
+// Reads over an A14 tract. Each entry is {bases missing from the tract, number of reads}.
+using TractCounts = std::vector<std::pair<int, int>>;
+
+// `hidden` adds one error on each side of the tract and splits every deletion in two, so that
+// neither identical slices nor CIGAR alleles show the true haplotype.
+Scene tract_scene(Platform plat, const std::array<TractCounts, 3>& per_hp, bool hidden, uint64_t seed) {
+    Rng rng{seed + 700};
+    Scene sc;
+    std::string ref = random_seq(rng, 1200);
+    ref.replace(598, 18, "GC" + std::string(14, 'A') + "CG");
+    sc.ref = {"chr20", ref};
+    for (size_t hp = 0; hp < 3; ++hp) {
+        int n = 0;
+        for (const auto& [gone, reads] : per_hp[hp]) {
+            const std::vector<Edit> split = {{601, 1, ""}, {604, gone - 1, ""}}, whole = {{600, gone, ""}};
+            const Hap hap = make_hap(ref, gone == 0 ? std::vector<Edit>{} : (hidden ? split : whole));
+            for (int i = 0; i < reads; ++i) {
+                ReadSpec s;
+                s.start = 50 + rng.below(200);
+                s.len = 850;
+                s.reverse = n++ & 1;
+                s.hp = static_cast<uint8_t>(hp);
+                s.qual = plat == Platform::ONT ? 25 : 35;
+                BamRecord r = make_read(hap, s, rng);
+                for (const int lo : {562, 618}) {
+                    if (!hidden) break;
+                    const int p = lo + rng.below(34);
+                    const auto q = static_cast<size_t>(p - r.pos - (p > 614 ? gone : 0));
+                    r.seq[q] = "ACGT"[(base_to_idx(r.seq[q]) + 1 + rng.below(3)) % 4];
+                    r.qual[q] = 15;
+                }
+                sc.add(std::move(r));
+            }
+        }
+    }
+    sc.finish(560, 660);
+    sc.region.has_homopolymer = true;
+    return sc;
+}
+
+void test_phased_haploid_genotypes() {
+    std::puts("phased haploid genotypes");
+    const std::string a9(9, 'A');
+    const std::vector<Expected> hom9 = {{600, "C" + a9, {"C"}, 1, 1}}, het9 = {{600, "C" + a9, {"C"}, 0, 1}};
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        for (uint64_t seed = 1; seed <= 6; ++seed) {
+            const std::string tag = " platform " + std::to_string(static_cast<int>(plat)) + " seed " + std::to_string(seed);
+            const auto calls = [&](const std::array<TractCounts, 3>& per_hp) { return tract_scene(plat, per_hp, false, seed).call(plat); };
+            const TractCounts stutter = {{9, 9}, {8, 5}};
+            expect_calls("same -9/-8 stutter on both haplotypes is hom" + tag, calls({{{{9, 5}, {8, 4}}, stutter, stutter}}), hom9);
+            // An even split leaves the length open, but it must never turn into two alleles.
+            const TractCounts even = {{9, 7}, {8, 7}};
+            const auto got = calls({{{{9, 5}, {8, 5}}, even, even}});
+            check(std::none_of(got.begin(), got.end(), [](const VariantRecord& v) { return v.gt0 != v.gt1; }),
+                  "even -9/-8 stutter is never het" + tag + " got " + show(got));
+            const TractCounts noisy_ref = {{0, 12}, {1, 4}};
+            expect_calls("25% stutter on both haplotypes is hom-ref" + tag, calls({{{{0, 6}, {1, 2}}, noisy_ref, noisy_ref}}), {});
+            expect_calls("-9 on one haplotype is het" + tag, calls({{{}, {{9, 10}, {8, 2}}, {{0, 11}, {1, 1}}}}), het9);
+            auto both = calls({{{}, {{9, 11}, {8, 1}}, {{8, 11}, {9, 1}}}});
+            for (VariantRecord& v : both) {  // Allele order carries no meaning
+                if (v.alts.size() == 2 && v.alts[0].size() > v.alts[1].size()) {
+                    std::swap(v.alts[0], v.alts[1]);
+                    std::swap(v.ad[1], v.ad[2]);
+                }
+            }
+            expect_calls("-9 and -8 on separate haplotypes is 1/2" + tag, both, {{600, "C" + a9, {"C", "CA"}, 1, 2}});
+        }
+    }
+}
+
+// Both haplotypes show the same -9/-8 mix and no read supports the reference, so doubt about the
+// length must not drop the site. Without phase, this mix would be a plausible 1/2.
+void test_competing_homopolymer_lengths() {
+    std::puts("competing homopolymer lengths");
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        for (uint64_t seed = 1; seed <= 6; ++seed) {
+            const std::string tag = " platform " + std::to_string(static_cast<int>(plat)) + " seed " + std::to_string(seed);
+            const auto got = tract_scene(plat, {{{}, {{9, 7}, {8, 6}}, {{9, 6}, {8, 6}}}}, false, seed).call(plat);
+            expect_calls("13 x -9 and 12 x -8 is hom -9" + tag, got, {{600, "C" + std::string(9, 'A'), {"C"}, 1, 1}});
+            check(got.size() == 1 && got[0].qual >= 100.0 && got[0].gq < 8 && got[0].ad[0] == 0,
+                  "high QUAL, honest low GQ, no reference reads" + tag + " got " + show(got));
+        }
+    }
+}
+
+void test_median_and_pooled_consensus() {
+    std::puts("median and pooled consensus");
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        for (uint64_t seed = 1; seed <= 6; ++seed) {
+            const std::string tag = " platform " + std::to_string(static_cast<int>(plat)) + " seed " + std::to_string(seed);
+            const auto finds_del5 = [&](const std::string& name, const std::array<TractCounts, 3>& per_hp) {
+                const Scene sc = tract_scene(plat, per_hp, true, seed);
+                const HaplotypeEval ev = sc.evaluate(plat), again = sc.evaluate(plat);
+                const std::string want = make_hap(sc.ref.seq, {{600, 5, ""}}).seq.substr(560, 95);
+                check(std::find(ev.haplotypes.begin(), ev.haplotypes.end(), want) != ev.haplotypes.end(), name + tag);
+                check(ev.haplotypes == again.haplotypes, name + " is deterministic" + tag);
+            };
+            // -5 is the median of HP1 but only its third most frequent length.
+            finds_del5("median length of one haplotype", {{{}, {{8, 5}, {5, 3}, {2, 5}}, {{0, 8}}}});
+            // -5 occurs once per phase group, so only the pooled reads show it.
+            finds_del5("modal length of all reads", {{{{2, 1}, {5, 1}, {8, 1}}, {{3, 1}, {5, 1}, {7, 1}}, {{4, 1}, {5, 1}, {6, 1}}}});
+        }
+    }
+}
+
 void test_long_read_variants() {
     std::puts("long reads");
     for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
@@ -606,8 +712,8 @@ void test_evaluation_contract() {
         hp1 += m.hap_tag == 1;
         check(m.mapq >= cfg.min_mapq && m.weight > 0.99f && m.spans_region, "sampled read metadata");
     }
-    // Among usable reads, 5/9 are HP1 and 5/18 are reverse.
-    check(std::abs(hp1 - 40) <= 2 && std::abs(rev - 20) <= 3, "HP and strand proportions preserved");
+    // Among usable reads, 5/9 are HP1 and 5/18 are reverse: 31 and 16 of the 56 kept.
+    check(cfg.max_region_depth == 56 && std::abs(hp1 - 31) <= 2 && std::abs(rev - 16) <= 3, "HP and strand proportions preserved");
     check(sc.evaluate(Platform::HiFi).log_liks == ev.log_liks, "evaluation is deterministic");
 }
 
@@ -693,7 +799,9 @@ void test_likelihoods_match_reference_forward(bool repeats) {
         }
     }
     std::printf("  max |fast - full| = %.4f nats\n", worst);
-    check(worst < 0.1, "max |fast - full| = " + std::to_string(worst) + " nats");
+    // The fast pass takes the better of opening and extending a gap instead of their sum. The error
+    // grows in proportion to the gap-open slope, so only repeats need the wider bound.
+    check(worst < (repeats ? 0.15 : 0.1), "max |fast - full| = " + std::to_string(worst) + " nats");
 }
 
 void test_normalize() {
@@ -847,6 +955,9 @@ int main() {
     test_homozygous_floor();
     test_length_consensus();
     test_phase_concordance();
+    test_phased_haploid_genotypes();
+    test_competing_homopolymer_lengths();
+    test_median_and_pooled_consensus();
     test_long_read_variants();
     test_compound_het();
     test_strand_bias();

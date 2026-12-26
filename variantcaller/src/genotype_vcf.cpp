@@ -237,7 +237,7 @@ private:
 // `hom_eps` is the chance that a read from a homozygous site shows some other allele (stutter or
 // contamination). Read likelihoods are relative to the read's best haplotype, so such a read scores 1.
 // The pair-HMM already discounts gaps in repeats. A higher rate there would count stutter twice and
-// lose unphased hets.
+// lose unphased hets. Used where too few reads are phased for phased_genotype_log_lik().
 double genotype_log_lik(const HaplotypeEval& eval, const ReadLikelihoods& lk, size_t a, size_t b,
                         bool use_phase, const std::vector<double>& flip, double hom_eps) {
     const size_t H = lk.haps, R = eval.reads.size();
@@ -258,6 +258,48 @@ double genotype_log_lik(const HaplotypeEval& eval, const ReadLikelihoods& lk, si
     }
     const double x = o1.value(), y = o2.value();
     return shared.value() + std::max(x, y) + std::log1p(std::exp(-std::abs(x - y))) - std::log(2.0);
+}
+
+// Haploid log-likelihood of each haplotype within each phase group. Every read has the same error
+// floor under every haplotype, so stutter costs a homozygous pair no more than a heterozygous one.
+struct PhasedLikelihoods {
+    std::array<std::vector<double>, 2> hap;  // hap[HP - 1][h]
+    double unphased_weight = 0.0;
+};
+
+PhasedLikelihoods phase_factored(const HaplotypeEval& eval, const ReadLikelihoods& lk, const std::vector<double>& flip,
+                                 const std::array<int, 3>& hp_reads) {
+    const size_t H = lk.haps, R = eval.reads.size();
+    PhasedLikelihoods out;
+    // With few phased reads, the unphased ones carry more of the evidence.
+    out.unphased_weight = hp_reads[1] >= 6 && hp_reads[2] >= 6 ? 0.25 : 0.60;
+    for (auto& v : out.hap) v.assign(H, 0.0);
+    for (size_t r = 0; r < R; ++r) {
+        if (flip[r] <= 0.0) continue;
+        const size_t hp = eval.reads[r].hap_tag - 1u;
+        // Low enough that two or three clean reads on one haplotype outweigh the indel prior.
+        const double eps = std::clamp(0.25 * flip[r], 0.003, 0.03);
+        for (size_t h = 0; h < H; ++h) out.hap[hp][h] += std::log((1.0 - eps) * lk.prob[r * H + h] + eps);
+    }
+    return out;
+}
+
+double phased_genotype_log_lik(const ReadLikelihoods& lk, const PhasedLikelihoods& pl, size_t a, size_t b,
+                               const std::vector<double>& flip) {
+    constexpr double kUnphasedEps = 0.005;
+    const auto& [h1, h2] = pl.hap;
+    double phased = h1[a] + h2[b];
+    if (a != b) {
+        const double swapped = h1[b] + h2[a];
+        phased = std::max(phased, swapped) + std::log1p(std::exp(-std::abs(phased - swapped))) - std::log(2.0);
+    }
+    LogProduct unphased;
+    for (size_t r = 0; r < flip.size(); ++r) {
+        if (flip[r] > 0.0) continue;
+        const double p = 0.5 * (lk.prob[r * lk.haps + a] + lk.prob[r * lk.haps + b]);
+        unphased.mul((1.0 - kUnphasedEps) * p + kUnphasedEps);
+    }
+    return phased + pl.unphased_weight * unphased.value();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -439,12 +481,18 @@ std::vector<VariantRecord> call_region_variants(const RefContig& ref, const Acti
         ++hp_reads[m.hap_tag];
     }
 
+    const bool phased_region = use_phase && hp_reads[1] >= 4 && hp_reads[2] >= 4;
+    PhasedLikelihoods phased;
+    if (phased_region) phased = phase_factored(eval, lk, flip, hp_reads);
+    const double hom_alt_eps = use_phase && region.has_homopolymer ? 0.01 : cfg.hom_error_floor;
+
     std::vector<Genotype> gts;
     gts.reserve(H * (H + 1) / 2);
     for (size_t a = 0; a < H; ++a) {
         for (size_t b = a; b < H; ++b) {
-            gts.push_back({static_cast<int>(a), static_cast<int>(b),
-                           genotype_log_lik(eval, lk, a, b, use_phase, flip, cfg.hom_error_floor) + log_prior(a, b)});
+            const double ll = phased_region ? phased_genotype_log_lik(lk, phased, a, b, flip)
+                                            : genotype_log_lik(eval, lk, a, b, use_phase, flip, hom_alt_eps);
+            gts.push_back({static_cast<int>(a), static_cast<int>(b), ll + log_prior(a, b)});
         }
     }
     const Genotype best = *std::max_element(gts.begin(), gts.end(), [](const Genotype& x, const Genotype& y) {
@@ -517,34 +565,53 @@ std::vector<VariantRecord> call_region_variants(const RefContig& ref, const Acti
     if (mq0_frac >= 0.55) return {};
 
     std::vector<VariantRecord> out;
-    std::vector<int> allele(H);
+    std::vector<int> allele(H);  // Per haplotype: 0 = reference, k = alt k, -1 = some other alt at the site
     for (Site& site : sites) {
         VariantRecord& v = site.rec;
         const size_t n_alt = v.alts.size();
+        const int32_t site_pos = v.pos_1based, site_end = v.pos_1based + static_cast<int32_t>(v.ref.size());
+        const bool is_indel = std::any_of(v.alts.begin(), v.alts.end(), [&](const std::string& a) { return a.size() != v.ref.size(); });
+        const auto competes = [&](int e) {
+            const Event& x = events[static_cast<size_t>(e)];
+            return (x.pos < site_end && x.end() > site_pos) ||
+                   (is_indel && !x.is_snp() && x.pos <= site_end && x.end() >= site_pos);
+        };
         for (size_t h = 0; h < H; ++h) {
             allele[h] = 0;
             for (size_t k = 0; k < n_alt; ++k) {
                 const auto& need = site.alt_events[k];
                 if (std::all_of(need.begin(), need.end(), [&](int e) { return has(h, e); })) allele[h] = static_cast<int>(k) + 1;
             }
+            if (allele[h] == 0 && std::any_of(hap_events[h].begin(), hap_events[h].end(), competes)) allele[h] = -1;
         }
 
         // Site-level QUAL and GQ, so a weak event cannot borrow confidence from a strong neighbour.
         double best_absent = -std::numeric_limits<double>::infinity(), best_other = best_absent;
+        double best_other_zyg = best_absent;  // As best_other, without other alts at the called zygosity
         const auto called = std::minmax(allele[A], allele[B]);
         for (const Genotype& g : gts) {
-            const auto pair = std::minmax(allele[static_cast<size_t>(g.a)], allele[static_cast<size_t>(g.b)]);
-            if (pair.second == 0) best_absent = std::max(best_absent, g.post);
-            if (pair != called) best_other = std::max(best_other, g.post);
+            const int ga = allele[static_cast<size_t>(g.a)], gb = allele[static_cast<size_t>(g.b)];
+            if (ga == 0 && gb == 0) best_absent = std::max(best_absent, g.post);
+            if (std::minmax(ga, gb) == called) continue;
+            best_other = std::max(best_other, g.post);
+            const bool same_zyg = called.second == 1 && ((called.first == 1 && ga != 0 && gb != 0) ||
+                                                         (called.first == 0 && (ga == 0) != (gb == 0)));
+            if (!same_zyg) best_other_zyg = std::max(best_other_zyg, g.post);
         }
+        const auto gq_against = [&](double other) {
+            return static_cast<int32_t>(std::clamp(std::round(phred(best.post - other)), 0.0, 99.0));
+        };
         v.qual = phred(best.post - best_absent);
-        v.gq = static_cast<int32_t>(std::clamp(std::round(phred(best.post - best_other)), 0.0, 99.0));
+        v.gq = gq_against(best_other);
+        // Doubt about the length of a certain variant lowers the reported GQ but must not drop the site.
+        const int32_t filter_gq = v.qual >= 25.0 ? gq_against(best_other_zyg) : v.gq;
 
         // Assign each informative read to the allele it fits best.
         std::array<AlleleEvidence, 3> ev;
         for (size_t r = 0; r < R; ++r) {
             std::array<double, 3> top{-1e9, -1e9, -1e9};
             for (size_t h = 0; h < H; ++h) {
+                if (allele[h] < 0) continue;
                 double& t = top[static_cast<size_t>(allele[h])];
                 t = std::max(t, lk.log_ratio[r * H + h]);
             }
@@ -566,9 +633,7 @@ std::vector<VariantRecord> call_region_variants(const RefContig& ref, const Acti
         v.dp = ev[0].count + ev[1].count + ev[2].count;
         v.ad = {ev[0].count, ev[1].count, ev[2].count};
 
-        const bool is_indel = std::any_of(v.alts.begin(), v.alts.end(), [&](const std::string& a) { return a.size() != v.ref.size(); });
         bool keep = true;
-        const bool phased_site = hp_reads[1] >= 4 && hp_reads[2] >= 4;
         for (size_t k = 1; keep && k <= n_alt; ++k) {
             const AlleleEvidence& alt = ev[k];
             AlleleEvidence other;
@@ -583,20 +648,22 @@ std::vector<VariantRecord> call_region_variants(const RefContig& ref, const Acti
                 return n > 0 ? static_cast<double>(alt.hp[h]) / n : 0.0;
             };
             const double f1 = hp_frac(1), f2 = hp_frac(2);
-            const bool enriched = phased_site && std::max(f1, f2) >= 0.55 && std::abs(f1 - f2) >= 0.35;
+            const bool enriched = phased_region && std::max(f1, f2) >= 0.55 && std::abs(f1 - f2) >= 0.35;
             const double af = static_cast<double>(alt.count) / std::max(1, v.dp);
             const double min_af = (is_indel ? cfg.min_indel_af : cfg.min_snp_af) * (enriched ? 0.65 : 1.0);
             const double min_qual = (is_indel ? cfg.min_indel_qual : cfg.min_snp_qual) * (enriched ? 0.70 : 1.0);
-            keep = v.qual >= min_qual && v.gq >= (is_indel && enriched ? kMinGqEnriched : kMinGq) &&
-                   alt.count >= (is_indel ? cfg.min_indel_reads : cfg.min_alt_reads) && af >= min_af &&
+            // Two reads are enough for an indel when both come from the same haplotype.
+            const int min_indel_reads = enriched ? std::min(2, cfg.min_indel_reads) : cfg.min_indel_reads;
+            keep = v.qual >= min_qual && filter_gq >= (is_indel && enriched ? kMinGqEnriched : kMinGq) &&
+                   alt.count >= (is_indel ? min_indel_reads : cfg.min_alt_reads) && af >= min_af &&
                    alt.mapq_sum >= kMinMeanAltMapq * alt.count && !strand_biased(alt, other, is_indel, enriched, plat);
             // Stutter in a homopolymer hits both haplotypes alike; a real het indel does not.
-            if (keep && use_phase && is_indel && phased_site && std::max(f1, f2) < 0.45 && std::abs(f1 - f2) < 0.25 &&
+            if (keep && is_indel && phased_region && std::max(f1, f2) < 0.45 && std::abs(f1 - f2) < 0.25 &&
                 homopolymer_context(ref, v.pos_1based, v.ref.size()) >= 5) {
                 keep = false;
             }
             // The same holds for a het call at higher stutter rates in any short repeat.
-            if (keep && use_phase && is_indel && phased_site && v.gt0 == 0 && v.gt1 == 1 &&
+            if (keep && is_indel && phased_region && v.gt0 == 0 && v.gt1 == 1 &&
                 std::max(f1, f2) < 0.72 && std::abs(f1 - f2) < 0.22 &&
                 (homopolymer_context(ref, v.pos_1based, v.ref.size()) >= 4 ||
                  di_repeat_context(ref, v.pos_1based, v.ref.size()) >= 6)) {

@@ -223,9 +223,10 @@ void add_exact_slices(const TileReads& tile, const std::vector<Slice>& slices, C
     }
 }
 
-// Source D: per phase group (0 = unphased), the columnwise consensus of the spanning slices that
-// share a modal length. Slices of equal length line up apart from substitutions, so the vote removes
-// random base errors and does not depend on how the aligner split an indel.
+// Source D: per phase group (0 = unphased, 3 = all reads), the columnwise consensus of the spanning
+// slices that share a modal or the median length. The median stays on the true length when stutter
+// spreads the reads over many lengths. Slices of equal length line up apart from substitutions, so
+// the vote removes random base errors and does not depend on how the aligner split an indel.
 void add_length_consensus(const TileReads& tile, const std::vector<Slice>& slices, std::string_view ref_win,
                           CandidatePool& pool) {
     struct LengthCount {
@@ -235,10 +236,10 @@ void add_length_consensus(const TileReads& tile, const std::vector<Slice>& slice
     std::vector<LengthCount> lengths;
     std::vector<std::array<int, 4>> votes;
     std::string consensus;
-    for (int group = 0; group < 3; ++group) {
+    for (int group = 0; group < 4; ++group) {
         const auto member = [&](const Slice& s) {
             const int hp = tile.reads[s.tile_idx].hap_tag;
-            return s.spans() && (hp <= 2 ? hp : 0) == group;
+            return s.spans() && (group == 3 || (hp <= 2 ? hp : 0) == group);
         };
         lengths.clear();
         int total = 0;
@@ -255,9 +256,7 @@ void add_length_consensus(const TileReads& tile, const std::vector<Slice>& slice
         std::sort(lengths.begin(), lengths.end(), [](const LengthCount& a, const LengthCount& b) {
             return a.count != b.count ? a.count > b.count : a.len < b.len;
         });
-        for (size_t k = 0; k < std::min<size_t>(2, lengths.size()); ++k) {
-            const auto [len, count] = lengths[k];
-            if (count < 2 || (k == 1 && group != 0 && count < 0.25 * total)) break;
+        const auto emit = [&](int32_t len, double score) {
             votes.assign(static_cast<size_t>(len), {0, 0, 0, 0});
             for (const Slice& s : slices) {
                 if (!member(s) || s.len() != len) continue;
@@ -277,8 +276,23 @@ void add_length_consensus(const TileReads& tile, const std::vector<Slice>& slice
                 const int rb = base_to_idx(ref_win[i]);
                 if (rb < 4 && votes[i][static_cast<size_t>(rb)] == *top) consensus[i] = ref_win[i];
             }
-            pool.add(consensus, count + 2.0);
+            pool.add(consensus, score);
+        };
+        size_t emitted = 0;
+        for (; emitted < std::min<size_t>(2, lengths.size()); ++emitted) {
+            const auto [len, count] = lengths[emitted];
+            if (count < 2 || (emitted == 1 && group != 0 && count < 0.25 * total)) break;
+            emit(len, count + 2.0);
         }
+        if (total < 4) continue;
+        std::vector<LengthCount> by_len = lengths;
+        std::sort(by_len.begin(), by_len.end(), [](const LengthCount& a, const LengthCount& b) { return a.len < b.len; });
+        size_t mid = 0;
+        for (int seen = by_len[0].count; seen < (total + 1) / 2; seen += by_len[mid].count) ++mid;
+        const auto [median, count] = by_len[mid];
+        const auto done = lengths.begin() + static_cast<std::ptrdiff_t>(emitted);
+        const bool is_new = std::none_of(lengths.begin(), done, [&](const LengthCount& c) { return c.len == median; });
+        if (is_new && count >= 2) emit(median, count + 1.5);
     }
 }
 
