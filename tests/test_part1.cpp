@@ -243,19 +243,24 @@ void test_io() {
     assert(idx.linear_ioffsets.size() == 3 && idx.linear_ioffsets[0] == first);
     for (auto p : {Platform::Illumina, Platform::HiFi, Platform::ONT}) {
         auto all = load_bam_all_tiles_streaming("part1_io.bam", hdr, 1,
-                                                {{16384, 16422}, {16422, 33000}, {33000, 82000}}, 1, p);
-        assert(all.size() == 3 && all[0].reads.size() == 3 && all[1].reads.size() == 2);
+            {{16384, 16422}, {16422, 33000}, {33000, 60000}, {60000, 82000}}, 1, p);
+        assert(all.size() == 4 && all[0].reads.size() == 3 && all[1].reads.size() == 2);
         assert(all[2].reads.size() == 1 && all[2].reads.front().seq == multi.seq);
-        for (const auto& t : all) {
-            auto got = load_bam_tile("part1_io.bam", hdr, idx, 1,
-                                     t.own_start, t.own_end, t.fetch_start, t.fetch_end, p);
-            assert(got.reads.size() == t.reads.size());
-            for (size_t i = 0; i < got.reads.size(); ++i) {
-                const auto& a = got.reads[i];
-                const auto& z = t.reads[i];
-                assert(a.pos == z.pos && a.ref_end == z.ref_end && a.qual == z.qual);
-                assert(a.seq == z.seq && a.cigar == z.cigar && a.mapq == z.mapq && a.flag == z.flag);
-                assert(i == a.read_id && i == z.read_id);
+        for (int threads : {1, 4}) {
+            #pragma omp parallel for num_threads(threads)
+            for (size_t j = 0; j < all.size(); ++j) {
+                const auto& t = all[j];
+                auto got = load_bam_tile("part1_io.bam", hdr, idx, 1,
+                                         t.own_start, t.own_end, t.fetch_start, t.fetch_end, p);
+                assert(got.reads.size() == t.reads.size());
+                for (size_t i = 0; i < got.reads.size(); ++i) {
+                    const auto& a = got.reads[i];
+                    const auto& z = t.reads[i];
+                    assert(a.pos == z.pos && a.ref_end == z.ref_end && a.qual == z.qual);
+                    assert(a.seq == z.seq && a.cigar == z.cigar && a.mapq == z.mapq && a.flag == z.flag);
+                    assert(a.left_clip == z.left_clip && a.right_clip == z.right_clip);
+                    assert(i == a.read_id && i == z.read_id);
+                }
             }
         }
         const auto& decoded = all[0].reads[1];
@@ -271,14 +276,17 @@ void test_io() {
     multi.cigar = {make_cigar(1000, CIGAR_S), make_cigar(62000, CIGAR_M),
                    make_cigar(1000, CIGAR_X), make_cigar(1000, CIGAR_I)};
     assert(infer_platform(hdr, {multi, multi, r}) == Platform::ONT);
-    for (size_t i : {0, 1, 2, 3, 12 + 5}) {
+    for (size_t i : {0, 1, 2, 3, 12 + 5, 23}) {
         files["part1_bad"] = bgzf(h);
-        files["part1_bad"][i] ^= 1;
+        // At offset 23, replace the first DEFLATE block type with the reserved type.
+        files["part1_bad"][i] ^= i == 23 ? 6 : 1;
         bool rejected = false;
         try { (void)read_bam_header("part1_bad"); }
         catch (const std::exception&) { rejected = true; }
         assert(rejected);
     }
+    // A rejected block must not poison the next stream on this worker.
+    assert(read_bam_header("part1_io.bam").header_text == hdr.header_text);
 }
 
 TileReads reads_for(const RefContig& ref, int n = 24) {
@@ -292,6 +300,87 @@ void mutate(TileReads& tile, int pos, int n, int first = 0, int offset = 1) {
         auto& base = tile.reads[i].seq[pos];
         base = alt(base, offset);
     }
+}
+
+void test_indel_window() {
+    auto ref = reference(900);
+    ref.seq.replace(98, 16, 16, 'A');
+    ref.seq.replace(260, 20, "ATATATATATATATATATAT");
+    auto t = reads_for(ref, 25);
+    auto gap = [&](int id, int anchor, int len) {
+        auto& r = t.reads[id];
+        int cut = anchor + 1;
+        if (len > 0) r.seq.insert(cut, len, r.seq[anchor]);
+        else r.seq.erase(cut, -len);
+        r.qual.resize(r.seq.size(), 35);
+        r.cigar = {make_cigar(cut, CIGAR_M), make_cigar(std::abs(len), len > 0 ? CIGAR_I : CIGAR_D),
+                   make_cigar(ref.length() - cut + std::min(len, 0), CIGAR_M)};
+    };
+    gap(0, 100, 1);
+    gap(1, 106, 1);   // Inclusive endpoints of a seven-base window.
+    gap(2, 260, -12);
+    gap(3, 264, -2);  // Earlier deletion extends farther.
+    gap(4, 420, 1);
+    gap(5, 420, -1);  // Combined support at one anchor.
+    gap(6, 600, 1);
+    gap(7, 607, 1);   // One base too far apart.
+    auto& r = t.reads[8];
+    r.seq.insert(731, "G");
+    r.seq.erase(736, 1);
+    r.cigar = {make_cigar(731, CIGAR_M), make_cigar(1, CIGAR_I), make_cigar(4, CIGAR_M),
+               make_cigar(1, CIGAR_D), make_cigar(164, CIGAR_M)};
+    for (auto p : {Platform::Illumina, Platform::HiFi, Platform::ONT}) {
+        auto cfg = default_config(p);
+        auto result = scan_tile_pileup(ref, t, p, cfg);
+        const auto& a = result.active_regions;
+        assert(a.size() == 3);  // Two gaps on read 8 are only one supporting read.
+        assert(a[0].has_indel && a[0].has_homopolymer && a[0].core_start == 100 && a[0].core_end >= 107);
+        assert(a[1].has_indel && a[1].core_start == 260 && a[1].core_end >= 273);
+        assert(a[2].has_indel && a[2].core_start == 420 && a[2].core_end >= 422);
+        cfg.min_indel_reads = 3;
+        assert(scan_tile_pileup(ref, t, p, cfg).active_regions.empty());
+    }
+    t.reads.push_back(read(ref.seq, 0, 25));
+    auto ont = scan_tile_pileup(ref, t, Platform::ONT, default_config(Platform::ONT));
+    for (const auto& region : ont.active_regions) assert(region.core_start != 100);
+}
+
+void test_snp_recovery() {
+    auto ref = reference(300);
+    ref.seq.replace(148, 5, "GTACG");
+    auto t = reads_for(ref, 30);
+    mutate(t, 150, 28);
+    auto cfg = default_config(Platform::HiFi);
+    auto hom = scan_tile_pileup(ref, t, Platform::HiFi, cfg);
+    assert(hom.fast_snp_calls.size() == 1 && hom.active_regions.empty());
+    const auto& v = hom.fast_snp_calls.front();
+    assert(v.gt0 == 1 && v.gt1 == 1 && v.ad[0] == 2 && v.ad[1] == 28 && v.gq >= 25);
+
+    // A single high-quality reference observation can flip a 13/14 ALT genotype.
+    auto marginal = reads_for(ref, 14);
+    mutate(marginal, 150, 13);
+    for (int i = 0; i < 13; ++i) marginal.reads[i].qual[150] = 12;
+    auto floored = scan_tile_pileup(ref, marginal, Platform::HiFi, cfg);
+    cfg.hom_error_floor = 0;
+    auto no_floor = scan_tile_pileup(ref, marginal, Platform::HiFi, cfg);
+    assert(floored.fast_snp_calls.size() == 1 && floored.fast_snp_calls.front().gt0 == 1);
+    assert(no_floor.fast_snp_calls.size() == 1 && no_floor.fast_snp_calls.front().gt0 == 0);
+
+    auto check_assembly = [&] {
+        auto result = scan_tile_pileup(ref, t, Platform::Illumina, default_config(Platform::Illumina));
+        assert(result.fast_snp_calls.empty() && result.active_regions.size() == 1);
+        const auto& region = result.active_regions.front();
+        assert(region.core_start == 150 && region.core_end == 151);
+        assert(!region.has_indel && region.read_indices.size() == t.reads.size());
+    };
+    check_assembly();  // 93% on short reads goes through assembly.
+    t = reads_for(ref, 30);
+    mutate(t, 150, 15);
+    for (auto& r : t.reads) r.mapq = 12;
+    check_assembly();
+    for (auto& r : t.reads) r.mapq = 60;
+    t.reads.back().mapq = 0;
+    check_assembly();
 }
 
 void test_pileup() {
@@ -414,6 +503,57 @@ void test_pileup() {
     assert(scan_tile_pileup(ref, t, p, strict).fast_snp_calls.empty());
 }
 
+void test_phase_window() {
+    const auto cfg = default_config(Platform::HiFi);
+    const auto ref = reference(600000);
+    TileReads t{50000, 550000, 25000, 575000, {}};
+    auto marker = [&](int pos, int depth, int n, int mq, bool both_strands = true) {
+        for (int i = 0; i < depth; ++i) {
+            auto r = read(ref.seq.substr(pos - 20, 41), pos - 20, t.reads.size());
+            r.mapq = mq;
+            if (pos == t.fetch_start && i % 2) r.seq[19] = alt(r.seq[19]);
+            if (pos == t.fetch_end - 1 && i % 2) r.seq[21] = alt(r.seq[21]);
+            if (i < n) {
+                r.seq[20] = alt(r.seq[20]);
+                if (!both_strands) r.flag = 0;
+            }
+            t.reads.push_back(std::move(r));
+        }
+    };
+    marker(t.fetch_start, 50, 11, 15);
+    marker(30000, 7, 4, 60, false);
+    marker(40000, 20, 10, 14);
+    marker(560000, 10, 6, 60, false);
+    marker(t.fetch_end - 1, 50, 39, 15);
+    auto scan = scan_tile_pileup(ref, t, Platform::HiFi, cfg);
+    assert(scan.phase_hets.size() == 3 && scan.active_regions.empty() && scan.fast_snp_calls.empty());
+    assert(scan.phase_hets[0].pos == t.fetch_start && scan.phase_hets[1].pos == 30000);
+    assert(scan.phase_hets[2].pos == t.fetch_end - 1);
+
+    // Time only phasing on a full padded tile with 30x coverage and one marker per kb.
+    t.reads.clear();
+    std::vector<PhaseHet> hets;
+    for (int pos = t.fetch_start + 500; pos < t.fetch_end; pos += 1000) {
+        hets.push_back({pos, static_cast<uint8_t>(base_to_idx(ref.seq[pos])),
+                        static_cast<uint8_t>(base_to_idx(alt(ref.seq[pos]))), 60});
+    }
+    for (int start = t.fetch_start; start < t.fetch_end; start += 500) {
+        auto r = read(ref.seq.substr(start, 15000), start, t.reads.size());
+        if (r.read_id % 2) {
+            for (int pos = start; pos < r.ref_end; pos += 1000)
+                r.seq[pos - start] = alt(r.seq[pos - start]);
+        }
+        t.reads.push_back(std::move(r));
+    }
+    auto start = std::chrono::steady_clock::now();
+    phase_long_reads(ref, t, hets, Platform::HiFi, cfg);
+    auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+    assert(t.reads.front().hap_tag != 0 && t.reads[1].hap_tag != 0);
+    assert(t.reads.front().hap_tag != t.reads[1].hap_tag);
+    for (const auto& r : t.reads) assert(r.hap_tag == t.reads[r.read_id % 2].hap_tag);
+    std::cout << "500 kb tile phasing, " << hets.size() << " markers, " << elapsed.count() << " ms\n";
+}
+
 void test_phasing() {
     constexpr int n = 15000;
     auto ref = reference(n);
@@ -450,7 +590,7 @@ void test_phasing() {
         for (const auto& r : t.reads) {
             matching += r.hap_tag == 1 + r.read_id % 2;
             flipped += r.hap_tag == 2 - r.read_id % 2;
-            assert(!r.hap_tag || r.hap_conf >= 0.55f);
+            assert(!r.hap_tag || r.hap_conf >= 0.50f);
         }
         int correct = std::max(matching, flipped);
         assert(correct >= 196);
@@ -481,11 +621,17 @@ void test_phasing() {
     }
     blocks.reads.push_back(read(std::string(15, 'A'), 50, 10));
     blocks.reads.push_back(read(std::string(15, 'C'), 50, 11));
+    blocks.reads.push_back(read(std::string(15, 'C'), 50, 12));
+    blocks.reads[10].mapq = 25;
+    blocks.reads[12].mapq = 24;
+    blocks.reads[8].qual[5] = blocks.reads[8].qual[25] = 15;
     phase_long_reads(ref, blocks, markers, Platform::HiFi, default_config(Platform::HiFi));
     const auto& tagged = blocks.reads;
     assert(!tagged[7].hap_tag && tagged[8].hap_tag == tagged[0].hap_tag);
+    assert(tagged[8].hap_tag && tagged[8].hap_conf == 0.50f);
     assert(tagged[9].hap_tag && tagged[9].hap_tag == tagged[1].hap_tag);
     assert(tagged[10].hap_tag && tagged[11].hap_tag && tagged[10].hap_tag != tagged[11].hap_tag);
+    assert(!tagged[12].hap_tag && tagged[12].hap_conf == 0);
     auto prior = tagged[10].hap_tag;
     phase_long_reads(ref, blocks, {}, Platform::HiFi, default_config(Platform::HiFi));
     assert(tagged[10].hap_tag == prior);
@@ -523,8 +669,11 @@ void test_main() {
             bam += encode(r);
         }
     }
-    files["part1_cli.bam"] = bgzf(bam, true) + bgzf("");
-    files["part1_cli.bam.bai"] = bai({{0, {{first, bam.size()}}}}, {first});
+    std::string blocks;
+    for (size_t i = 0; i < bam.size(); i += 4096)
+        blocks += bgzf(std::string_view(bam).substr(i, 4096), true);
+    files["part1_cli.bam"] = blocks + bgzf("");
+    files["part1_cli.bam.bai"] = bai({{0, {{first, uint64_t(blocks.size()) << 16}}}}, {first});
     const auto single = run_cli("1");
     assert(single == run_cli("4"));
     files.erase("part1_cli.bam.bai");
@@ -570,7 +719,11 @@ void test_main() {
     bam = header("");
     for (int i = 0; i < 12; ++i) {
         auto r = read(ref.seq.substr(399500, 2000), 399500, i);
-        if (i < 6) r.seq[500] = 'C';
+        if (i < 6) {
+            r.seq[500] = 'C';
+            r.seq[800] = alt(r.seq[800]);
+            r.seq[820] = alt(r.seq[820]);
+        }
         if (i % 3 == 0) r.qual.assign(2000, 20);
         else r.qual.clear();
         bam += encode(r);
@@ -594,7 +747,11 @@ extern "C" void* __wrap_dlopen(const char*, int) { return nullptr; }
 
 namespace crestcall {
 HaplotypeEval evaluate_active_region(const RefContig&, const TileReads& tile,
-                                     const ActiveRegion& region, Platform, const CallConfig&) {
+                                     const ActiveRegion& region, Platform plat, const CallConfig& cfg) {
+    if (plat == Platform::HiFi) {
+        assert(tile.own_start == 0 && tile.own_end == cfg.tile_size);
+        assert(tile.fetch_start == 0 && tile.fetch_end == cfg.tile_size + cfg.tile_pad);
+    }
     HaplotypeEval e;
     e.total_depth = static_cast<int>(region.read_indices.size());
     e.mq0_count = tile.own_start;
@@ -602,7 +759,8 @@ HaplotypeEval evaluate_active_region(const RefContig&, const TileReads& tile,
 }
 
 std::vector<VariantRecord> call_region_variants(const RefContig& ref, const ActiveRegion& region,
-                                               const HaplotypeEval& e, Platform, const CallConfig&) {
+                                               const HaplotypeEval& e, Platform plat, const CallConfig&) {
+    if (plat == Platform::HiFi) return {};
     assert(region.start < 249999 && region.end > 250000 && e.total_depth == 20);
     std::vector<VariantRecord> out;
     for (int pos : {250000, 249999}) {
@@ -652,6 +810,9 @@ std::vector<VariantRecord> call_region_variants(const RefContig& ref, const Acti
 int main() {
     fixture::test_io();
     fixture::test_pileup();
+    fixture::test_indel_window();
+    fixture::test_snp_recovery();
+    fixture::test_phase_window();
     fixture::test_phasing();
     fixture::test_main();
     std::cout << "Part 1 tests passed\n";

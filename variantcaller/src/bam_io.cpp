@@ -164,7 +164,7 @@ void portable_inflate(const Byte* data, size_t n, Byte* out, size_t size) {
     if (used != size) corrupt();
 }
 
-// Public z_stream ABI. All mutable decoder state belongs to one block.
+// Public z_stream ABI. Each worker owns its stream and library handle.
 struct ZStream {
     Byte* next_in;
     unsigned avail_in;
@@ -188,23 +188,36 @@ struct ZLibrary {
     }
     using Init = int (*)(ZStream*, int, const char*, int);
     using Inflate = int (*)(ZStream*, int);
-    using End = int (*)(ZStream*);
+    using StreamOp = int (*)(ZStream*);
     Init init = symbol<Init>("inflateInit2_");
     Inflate inflate = symbol<Inflate>("inflate");
-    End end = symbol<End>("inflateEnd");
-    ~ZLibrary() { if (handle) dlclose(handle); }
+    StreamOp end = symbol<StreamOp>("inflateEnd");
+    StreamOp reset = symbol<StreamOp>("inflateReset");
+    ZStream z{};
+    ~ZLibrary() {
+        if (z.state) end(&z);
+        if (handle) dlclose(handle);
+    }
 
-    void decode(Byte* data, unsigned n, Byte* dest, unsigned size) const {
+    void decode(Byte* data, unsigned n, Byte* dest, unsigned size) {
         if (!init || !inflate || !end) return portable_inflate(data, n, dest, size);
-        ZStream z{};
+        // Each block starts a new raw stream with no previous dictionary.
+        if (z.state) {
+            if (reset(&z) != 0) corrupt();
+        } else if (init(&z, -15, "1", sizeof(z)) != 0) {
+            corrupt();
+        }
         z.next_in = data;
         z.avail_in = n;
         z.next_out = dest;
         z.avail_out = 65536;
-        // The ABI checks the major version and stream size.
-        if (init(&z, -15, "1", sizeof(z)) != 0) corrupt();
         int rc = inflate(&z, 4);  // Z_FINISH
-        if (end(&z) != 0 || rc != 1 || z.total_out != size || z.total_in != n) corrupt();
+        bool valid = rc == 1 && z.total_out == size && z.total_in == n;
+        if (!reset) {
+            valid = end(&z) == 0 && valid;
+            z = {};
+        }
+        if (!valid) corrupt();
     }
 };
 
@@ -219,7 +232,7 @@ class Bgzf {
         if (std::fread(dest, 1, n, file.get()) != n) corrupt();
     }
     bool next_block() {
-        static const ZLibrary z;
+        static thread_local ZLibrary z;
         do {
             block = next;
             size_t got = std::fread(encoded, 1, 12, file.get());

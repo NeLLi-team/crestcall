@@ -21,6 +21,7 @@ struct Evidence {
     uint32_t qsum[4]{};
     uint32_t ins = 0, del = 0, soft = 0;
     int deletion_span = 0;
+    const BamRecord* sole_indel_read = nullptr;  // Null once two reads support the anchor.
     int count(int i) const { return fwd[i] + rev[i]; }
 };
 
@@ -86,11 +87,16 @@ struct Pileup {
                 int anchor = pos == r.pos ? pos : pos - 1;
                 if (anchor >= begin && anchor < end) {
                     auto& e = detail(sites[anchor - begin]);
-                    if (code == CIGAR_S) ++e.soft;
-                    if (code == CIGAR_I) ++e.ins;
-                    if (code == CIGAR_D) {
-                        ++e.del;
-                        e.deletion_span = std::max(e.deletion_span, len);
+                    if (code == CIGAR_S) {
+                        ++e.soft;
+                    } else {
+                        if (!e.ins && !e.del) e.sole_indel_read = &r;
+                        else if (e.sole_indel_read != &r) e.sole_indel_read = nullptr;
+                        if (code == CIGAR_I) ++e.ins;
+                        else {
+                            ++e.del;
+                            e.deletion_span = std::max(e.deletion_span, len);
+                        }
                     }
                 }
                 if (code != CIGAR_S) {
@@ -130,7 +136,6 @@ Genotype genotype(const Coverage& c, const Evidence& e, const Snp& snp, Platform
     const double prior = std::clamp(cfg.snp_prior, 1e-12, 0.49);
     double scores[] = {10 * std::log10(1 - prior), 10 * std::log10(2 * prior / 3),
                        10 * std::log10(prior / 3), 20 * std::log10(prior)};
-    constexpr int alleles[][2] = {{0,0}, {0,1}, {1,1}, {1,2}};
     const int models = b >= 0 ? 4 : 3;
     double floor = plat == Platform::ONT ? 0.002 : plat == Platform::HiFi ? 0.0005 : 0.00075;
     double map_error = std::pow(10.0, -0.1 * c.mq_sum / c.depth);
@@ -139,10 +144,19 @@ Genotype genotype(const Coverage& c, const Evidence& e, const Snp& snp, Platform
         if (!counts[i]) continue;
         double err = std::clamp(std::pow(10.0, -0.1 * qsum[i] / counts[i]) + map_error,
                                 floor, 0.3);
-        const double ll[] = {std::log10(err / 3), std::log10(0.5 - err / 3), std::log10(1 - err)};
-        for (int g = 0; g < models; ++g) {
-            int copies = (alleles[g][0] == i) + (alleles[g][1] == i);
-            scores[g] += 10 * damping * counts[i] * ll[copies];
+        const double hom_err = std::max(err, cfg.hom_error_floor);
+        const double scale = 10 * damping * counts[i];
+        const double match = scale * std::log10(1 - hom_err);
+        const double mismatch = scale * std::log10(hom_err / 3);
+        const double het = scale * std::log10(0.5 - err / 3);
+        scores[0] += i == 0 ? match : mismatch;  // 0/0
+        scores[2] += i == 1 ? match : mismatch;  // 1/1
+        if (b < 0) {
+            scores[1] += het;
+        } else {
+            const double absent = scale * std::log10(err / 3);
+            scores[1] += i == 2 ? absent : het;  // 0/1
+            scores[3] += i == 0 ? absent : het;  // 1/2
         }
     }
     int best = std::max_element(scores, scores + models) - scores;
@@ -175,7 +189,7 @@ void call_snp(const RefContig& ref, const Pileup& pile, const Snp& snp, Platform
               const CallConfig& cfg, TilePileupResult& result) {
     const auto& c = pile.sites[snp.pos - pile.begin];
     const auto& e = pile.details[c.extra];
-    if (snp.af < cfg.min_snp_af || c.mq0 > c.depth || c.mq_sum < 15u * c.depth ||
+    if (snp.af < cfg.min_snp_af || c.mq0 >= c.depth || c.mq_sum < 9u * c.depth ||
         biased(c, e, snp.alt, plat)) return;
     auto gt = genotype(c, e, snp, plat, cfg);
     if (!gt.best || gt.qual < cfg.min_snp_qual) return;
@@ -360,21 +374,34 @@ TilePileupResult scan_tile_pileup(const RefContig& ref, const TileReads& tile,
 
     std::vector<Snp> candidates;
     std::vector<ActiveRegion> triggers;
+    int previous_anchor = from - 1;
     for (int pos = pile.begin; pos < pile.end; ++pos) {
         const auto& c = pile.sites[pos - pile.begin];
         if (!c.extra) continue;
         const auto& e = pile.details[c.extra];
         bool in_scan = from <= pos && pos < to;
-        if (in_scan) {
-            double min_indel = std::max<double>(cfg.min_indel_reads,
-                                                c.depth * cfg.min_indel_af * 0.65);
-            bool ins = e.ins >= min_indel, del = e.del >= min_indel;
-            bool clip = e.soft >= 3 && e.soft >= 0.12 * c.depth;
-            if (ins || del || clip) {
-                int last = std::min<int64_t>(ref.length(), int64_t(pos) + 1 + (del ? e.deletion_span : 0));
-                trigger(triggers, ref, cfg, pos, last, ins || del, clip);
+        if (in_scan && (e.ins || e.del)) {
+            // A trailing seven-base window can gain support only at an indel
+            // anchor. Include the anchor itself and the full span of each deletion.
+            uint64_t support = e.ins + e.del;
+            bool multiple_reads = !e.sole_indel_read;
+            int first = pos;
+            int64_t last = int64_t(pos) + 1 + e.deletion_span;
+            for (int i = previous_anchor; i >= std::max(from, pos - 6); --i) {
+                const auto& prev = pile.details[pile.sites[i - pile.begin].extra];
+                if (!prev.ins && !prev.del) continue;
+                support += prev.ins + prev.del;
+                multiple_reads |= prev.sole_indel_read != e.sole_indel_read;
+                first = i;
+                last = std::max(last, int64_t(i) + 1 + prev.deletion_span);
             }
+            previous_anchor = pos;
+            const double minimum = std::max<double>(cfg.min_indel_reads, 0.55 * cfg.min_indel_af * c.depth);
+            if (multiple_reads && support >= minimum)
+                trigger(triggers, ref, cfg, first, std::min<int64_t>(ref.length(), last), true);
         }
+        if (in_scan && e.soft >= 3 && e.soft >= 0.12 * c.depth)
+            trigger(triggers, ref, cfg, pos, pos + 1, false, true);
         if (!c.depth || ref.seq[pos] == 'N') continue;
         int a = 0, b = -1;
         for (int i = 1; i < 4; ++i) {
@@ -391,12 +418,11 @@ TilePileupResult scan_tile_pileup(const RefContig& ref, const TileReads& tile,
         bool second = e.count(b) >= cfg.min_alt_reads && e.count(b) >= c.depth * cfg.min_snp_af * 0.75;
         Snp snp{pos, a, second ? b : -1, af};
         int near = pile.near_indel[pos - pile.begin];
-        if (!short_reads && pos >= tile.fetch_start && pos < tile.fetch_end && c.depth >= 8 &&
-            af >= 0.25 && af <= 0.75 && !second && c.fwd + c.rev >= 2 &&
-            (c.depth >= 14 ? (e.fwd[a] >= 2 && e.rev[a] >= 2) : n >= 3) &&
-            c.mq_sum >= 20u * c.depth && near < 2) {
+        if (!short_reads && pos >= tile.fetch_start && pos < tile.fetch_end && c.depth >= 6 &&
+            af >= 0.22 && af <= 0.78 && !second && c.fwd + c.rev >= 2 &&
+            (c.depth < 10 || (e.fwd[a] && e.rev[a])) && c.mq_sum >= 15u * c.depth && near < 2) {
             auto gt = genotype(c, e, snp, plat, cfg);
-            if (gt.best == 1 && gt.gq >= 25) {
+            if (gt.best == 1 && gt.gq >= 20) {
                 result.phase_hets.push_back({pos, static_cast<uint8_t>(base_to_idx(ref.seq[pos])),
                                              static_cast<uint8_t>(a), static_cast<float>(gt.gq)});
             }
@@ -404,7 +430,8 @@ TilePileupResult scan_tile_pileup(const RefContig& ref, const TileReads& tile,
         if (!in_scan || n < cfg.min_alt_reads || af < 0.75 * cfg.min_snp_af) continue;
         if (!candidates.empty() && pos - candidates.back().pos <= 35) {
             trigger(triggers, ref, cfg, candidates.back().pos, pos + 1);
-        } else if (near || homopolymer(ref, pos, 5) ||
+        } else if (near || c.mq0 || c.mq_sum < 20u * c.depth || homopolymer(ref, pos, 5) ||
+                   (short_reads && af >= 0.72 && af <= 0.94) ||
                    (!short_reads && ((af >= 0.14 && af <= 0.35) || (af >= 0.65 && af <= 0.85)))) {
             trigger(triggers, ref, cfg, pos, pos + 1);
         }
@@ -528,7 +555,9 @@ void phase_long_reads(const RefContig&, TileReads& tile, const std::vector<Phase
     std::vector<int64_t> votes(hets.size());
     // Alternate optimal read assignments and site flips, then tag once using
     // the final set of phases. Ties keep their previous site orientation.
+    bool settled = false;
     for (int pass = 0; pass <= 6; ++pass) {
+        const bool tag = settled || pass == 6;
         std::fill(votes.begin(), votes.end(), 0);
         for (size_t r = 0; r < tile.reads.size(); ++r) {
             if (offsets[r] == offsets[r + 1]) continue;
@@ -541,9 +570,11 @@ void phase_long_reads(const RefContig&, TileReads& tile, const std::vector<Phase
                 ++count[hap];
             }
             int best = score[1] > score[0];
-            if (pass == 6) {
-                double conf = (score[best] - score[1 - best]) / (score[0] + score[1] + 1e-6);
-                if (conf >= 0.55 && (!count[1 - best] || count[best] >= 2)) {
+            if (tag) {
+                if (!score[best]) continue;
+                double conf = double(score[best] - score[1 - best]) / (score[0] + score[1]);
+                bool strong_single = count[best] == 1 && !count[1 - best] && score[best] >= 25;
+                if ((count[best] >= 2 && conf >= 0.50) || strong_single) {
                     tile.reads[r].hap_tag = 1 + best;
                     tile.reads[r].hap_conf = static_cast<float>(conf);
                 }
@@ -554,9 +585,13 @@ void phase_long_reads(const RefContig&, TileReads& tile, const std::vector<Phase
                 }
             }
         }
-        if (pass < 6) {
-            for (size_t i = 0; i < votes.size(); ++i)
-                if (votes[i]) phase[i] = votes[i] < 0;
+        if (tag) break;
+        settled = true;
+        for (size_t i = 0; i < votes.size(); ++i) {
+            if (votes[i] && phase[i] != (votes[i] < 0)) {
+                phase[i] = votes[i] < 0;
+                settled = false;
+            }
         }
     }
 }

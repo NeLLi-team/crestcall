@@ -123,42 +123,46 @@ void run(const std::string& bam, const std::string& fasta, const std::string& ou
     const auto index = load_bai(bam, tid);
     Platform plat = hdr.header_platform;
     auto cfg = default_config(plat);
-    std::vector<std::pair<int32_t, int32_t>> bounds;
-    for (int64_t start = 0; start < ref.length(); start += cfg.tile_size)
-        bounds.emplace_back(start, std::min<int64_t>(ref.length(), start + cfg.tile_size));
+    auto tile_bounds = [&] {
+        std::vector<std::pair<int32_t, int32_t>> bounds;
+        for (int64_t start = 0; start < ref.length(); start += cfg.tile_size)
+            bounds.emplace_back(start, std::min<int64_t>(ref.length(), start + cfg.tile_size));
+        return bounds;
+    };
+    auto bounds = tile_bounds();
 
     auto fetch = [&](int i) {
         auto [start, end] = bounds[i];
         return load_bam_tile(bam, hdr, index, tid, start, end, std::max(0, start - cfg.tile_pad),
                              std::min<int64_t>(ref.length(), int64_t(end) + cfg.tile_pad), plat);
     };
-    int count = static_cast<int>(bounds.size());
     int sample_idx = -1;
     TileReads sample;
-    if (!hdr.platform_from_header && index.valid) {
-        for (int i = 0; i < count; ++i) {
-            sample = fetch(i);
-            if (sample.reads.empty()) continue;
-            auto inferred = infer_platform(hdr, sample.reads);
-            if (inferred == plat) sample_idx = i;
-            plat = inferred;
-            cfg = default_config(plat);
+    std::vector<TileReads> streamed;
+    if (!hdr.platform_from_header) {
+        if (!index.valid)
+            streamed = load_bam_all_tiles_streaming(bam, hdr, tid, bounds, cfg.tile_pad, plat);
+        for (size_t i = 0; i < bounds.size(); ++i) {
+            if (index.valid) sample = fetch(i);
+            const auto& reads = index.valid ? sample.reads : streamed[i].reads;
+            if (reads.empty()) continue;
+            auto inferred = infer_platform(hdr, reads);
+            if (inferred == plat) {
+                if (index.valid) sample_idx = i;
+            } else {
+                // The provisional tiles have the wrong ownership and phasing margins.
+                plat = inferred;
+                cfg = default_config(plat);
+                bounds = tile_bounds();
+                streamed.clear();
+            }
             break;
         }
     }
-    std::vector<TileReads> streamed;
-    if (!index.valid) {
+    if (!index.valid && streamed.empty())
         streamed = load_bam_all_tiles_streaming(bam, hdr, tid, bounds, cfg.tile_pad, plat);
-        if (!hdr.platform_from_header) {
-            for (const auto& t : streamed) {
-                if (t.reads.empty()) continue;
-                plat = infer_platform(hdr, t.reads);
-                cfg = default_config(plat);
-                break;
-            }
-        }
-    }
 
+    const int count = static_cast<int>(bounds.size());
     std::vector<std::vector<VariantRecord>> results(count);
     std::vector<std::exception_ptr> failures(count);
     #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
