@@ -277,9 +277,9 @@ PhasedLikelihoods phase_factored(const HaplotypeEval& eval, const ReadLikelihood
     for (size_t r = 0; r < R; ++r) {
         if (flip[r] <= 0.0) continue;
         const size_t hp = eval.reads[r].hap_tag - 1u;
-        // High enough to discount stutter, low enough that a few clean reads on one haplotype
-        // outweigh the indel prior.
-        const double eps = std::clamp(0.5 * flip[r], 0.01, 0.08);
+        // Symmetric across all haplotypes; small enough to preserve low-depth SNP/indel recall
+        // while keeping homozygous and heterozygous pairs balanced.
+        const double eps = std::clamp(0.05 * flip[r], 0.001, 0.01);
         for (size_t h = 0; h < H; ++h) out.hap[hp][h] += std::log((1.0 - eps) * lk.prob[r * H + h] + eps);
     }
     return out;
@@ -287,7 +287,7 @@ PhasedLikelihoods phase_factored(const HaplotypeEval& eval, const ReadLikelihood
 
 double phased_genotype_log_lik(const ReadLikelihoods& lk, const PhasedLikelihoods& pl, size_t a, size_t b,
                                const std::vector<double>& flip) {
-    constexpr double kUnphasedEps = 0.015;
+    constexpr double kUnphasedEps = 0.002;
     const auto& [h1, h2] = pl.hap;
     double phased = h1[a] + h2[b];
     if (a != b) {

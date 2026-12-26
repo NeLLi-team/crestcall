@@ -386,6 +386,7 @@ public:
     }
 
 private:
+
     // True when no other allele at the same position has more support in the phase group. Ties go to
     // the allele seen first, so that two competing alleles are never spliced together.
     bool leads(int id, size_t group) const {
@@ -776,7 +777,7 @@ HapModel build_hap_model(std::string_view hap, Platform plat, const CallConfig& 
         double p_ins = base, p_del = base;
         if (h > 2) {
             const double p_tract = cfg.hp_gap_open_base + cfg.hp_gap_open_slope * (h - 2);
-            const double asym = plat == Platform::ONT && h >= 5 ? std::min(1.85, 1.0 + 0.14 * (h - 4)) : 1.0;
+            const double asym = plat == Platform::ONT && h >= 5 ? std::min(1.65, 1.0 + 0.11 * (h - 4)) : 1.0;
             p_ins = std::max(base, rate(p_tract / std::sqrt(asym)) / h);
             p_del = std::max(base, rate(p_tract * asym) / h);
         }
@@ -969,8 +970,7 @@ private:
     // dropped. kPrune exceeds the genotyper's 12-nat cap on one read's evidence.
     // Gap states take the better of "open" and "extend" instead of their sum: the two arrive from
     // different diagonals, so one always dominates. Equivalent gap placements merge, and are
-    // summed, in the match state. That is too coarse where deletions have a raised rate, so the
-    // deletion state is summed there.
+    // summed, in the match state.
     double forward(const ReadModel& rm, int q0, int n, const HapModel& hm, int h0, int m, int d_lo,
                    int d_hi, bool anchor_l, bool anchor_r, float stop_below) {
         const auto width = static_cast<size_t>(m) + 3;
@@ -984,16 +984,12 @@ private:
         const float* open_del = hm.open_del.data() + h0;
         const float* stay = hm.match.data() + h0;
         const float* stut = hm.stutter.data() + h0;
-        const auto enter_del = [&](const Cell& from, int j) {
-            const float opened = from.m + open_del[j], extended = from.d + ext_;
-            return open_del[j] > open_ins[j] ? log_add(opened, extended) : std::max(opened, extended);
-        };
 
         int lo = 0, hi = 0;
         if (anchor_l) {
             prev[0] = {0.0f, kNegInf, kNegInf};
             for (const int lim = std::min(m, d_hi); hi < lim; ++hi) {
-                const float d = enter_del(prev[hi], hi + 1);
+                const float d = std::max(prev[hi].m + open_del[hi + 1], prev[hi].d + ext_);
                 if (d < -kPrune) break;
                 prev[hi + 1] = {kNegInf, kNegInf, d};
             }
@@ -1028,13 +1024,13 @@ private:
                 Cell& z = cur[j];
                 z.m = e + log_add(diag.m + stay[j], std::max(diag.i, diag.d) + close_);
                 z.i = (same ? stut[j] : kLogQuarter) + std::max(up.m + open_ins[j], up.i + ext_);
-                z.d = enter_del(left, j);
+                z.d = std::max(left.m + open_del[j], left.d + ext_);
                 top = std::max(top, std::max(z.m, z.i));
             }
             if (top < stop_below) return top;
             const float floor = top - kPrune;
             for (hi = last; hi < lim; ++hi) {  // Deletions may run past the diagonal frontier
-                const float d = enter_del(cur[hi], hi + 1);
+                const float d = std::max(cur[hi].m + open_del[hi + 1], cur[hi].d + ext_);
                 if (d < floor) break;
                 cur[hi + 1] = {kNegInf, kNegInf, d};
             }
