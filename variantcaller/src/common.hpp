@@ -191,6 +191,7 @@ struct CallConfig {
     double min_snp_qual = 12.0;
     double min_indel_qual = 12.0;
     double overdispersion = 0.85;  // Likelihood damping factor for correlated errors
+    double hom_error_floor = 0.015;  // Per-read stutter/contamination floor for homozygous genotypes
     double hp_gap_open_base = 1e-4;
     double hp_gap_open_slope = 1e-3;
     double gap_extend = 0.12;
@@ -199,53 +200,62 @@ struct CallConfig {
 inline CallConfig default_config(Platform plat) noexcept {
     CallConfig c;
     if (plat == Platform::Illumina) {
+        c.tile_size = 250000;
+        c.tile_pad = 1000;
         c.min_mapq = 1;
         c.min_baseq = 12;
         c.min_alt_reads = 2;
         c.min_indel_reads = 2;
-        c.min_snp_af = 0.14;
-        c.min_indel_af = 0.12;
+        c.min_snp_af = 0.13;
+        c.min_indel_af = 0.11;
         c.active_pad = 30;
         c.max_region_depth = 90;
         c.max_haplotypes = 8;
         c.overdispersion = 0.90;
+        c.hom_error_floor = 0.012;
         c.hp_gap_open_base = 1.5e-4;
         c.hp_gap_open_slope = 8.0e-4;
         c.gap_extend = 0.15;
-        c.min_snp_qual = 14.0;
-        c.min_indel_qual = 14.0;
+        c.min_snp_qual = 13.0;
+        c.min_indel_qual = 12.0;
     } else if (plat == Platform::HiFi) {
+        c.tile_size = 500000;
+        c.tile_pad = 25000;
         c.min_mapq = 1;
         c.min_baseq = 10;
         c.min_alt_reads = 2;
         c.min_indel_reads = 2;
-        c.min_snp_af = 0.15;
-        c.min_indel_af = 0.15;
+        c.min_snp_af = 0.14;
+        c.min_indel_af = 0.14;
         c.active_pad = 35;
         c.max_region_depth = 72;
-        c.max_haplotypes = 8;
-        c.overdispersion = 0.80;
+        c.max_haplotypes = 10;
+        c.overdispersion = 0.84;
+        c.hom_error_floor = 0.025;
         c.hp_gap_open_base = 4.0e-4;
-        c.hp_gap_open_slope = 6.0e-3;
+        c.hp_gap_open_slope = 4.5e-3;
         c.gap_extend = 0.20;
-        c.min_snp_qual = 14.0;
-        c.min_indel_qual = 15.0;
+        c.min_snp_qual = 13.0;
+        c.min_indel_qual = 13.0;
     } else {  // ONT R10.4.1 SUP
+        c.tile_size = 500000;
+        c.tile_pad = 25000;
         c.min_mapq = 1;
         c.min_baseq = 8;
-        c.min_alt_reads = 3;
-        c.min_indel_reads = 3;
-        c.min_snp_af = 0.16;
-        c.min_indel_af = 0.18;
+        c.min_alt_reads = 2;
+        c.min_indel_reads = 2;
+        c.min_snp_af = 0.15;
+        c.min_indel_af = 0.14;
         c.active_pad = 40;
         c.max_region_depth = 72;
-        c.max_haplotypes = 8;
-        c.overdispersion = 0.65;
-        c.hp_gap_open_base = 2.0e-3;
-        c.hp_gap_open_slope = 1.8e-2;
-        c.gap_extend = 0.25;
-        c.min_snp_qual = 16.0;
-        c.min_indel_qual = 18.0;
+        c.max_haplotypes = 10;
+        c.overdispersion = 0.78;
+        c.hom_error_floor = 0.030;
+        c.hp_gap_open_base = 1.0e-3;
+        c.hp_gap_open_slope = 4.5e-3;
+        c.gap_extend = 0.22;
+        c.min_snp_qual = 13.0;
+        c.min_indel_qual = 10.0;
     }
     return c;
 }
