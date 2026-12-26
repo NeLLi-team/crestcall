@@ -245,7 +245,7 @@ double genotype_log_lik(const HaplotypeEval& eval, const ReadLikelihoods& lk, si
     for (size_t r = 0; r < R; ++r) {
         const double pa = lk.prob[r * H + a], pb = lk.prob[r * H + b];
         if (a == b) {
-            shared.mul((1.0 - hom_eps) * pa + hom_eps);
+            shared.mul(a > 0 && hom_eps > 0.0 ? (1.0 - hom_eps) * pa + hom_eps : pa);
         } else if (use_phase && flip[r] > 0.0) {
             const double e = flip[r];
             const double same = (1.0 - e) * pa + e * pb, swapped = e * pa + (1.0 - e) * pb;

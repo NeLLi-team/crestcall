@@ -146,11 +146,13 @@ Genotype genotype(const Coverage& c, const Evidence& e, const Snp& snp, Platform
                                 floor, 0.3);
         const double hom_err = std::max(err, cfg.hom_error_floor);
         const double scale = 10 * damping * counts[i];
-        const double match = scale * std::log10(1 - hom_err);
-        const double mismatch = scale * std::log10(hom_err / 3);
+        const double ref_match = scale * std::log10(1 - err);
+        const double ref_mismatch = scale * std::log10(err / 3);
+        const double hom_match = scale * std::log10(1 - hom_err);
+        const double hom_mismatch = scale * std::log10(hom_err / 3);
         const double het = scale * std::log10(0.5 - err / 3);
-        scores[0] += i == 0 ? match : mismatch;  // 0/0
-        scores[2] += i == 1 ? match : mismatch;  // 1/1
+        scores[0] += i == 0 ? ref_match : ref_mismatch;  // 0/0
+        scores[2] += i == 1 ? hom_match : hom_mismatch;  // 1/1
         if (b < 0) {
             scores[1] += het;
         } else {
@@ -381,23 +383,26 @@ TilePileupResult scan_tile_pileup(const RefContig& ref, const TileReads& tile,
         const auto& e = pile.details[c.extra];
         bool in_scan = from <= pos && pos < to;
         if (in_scan && (e.ins || e.del)) {
-            // A trailing seven-base window can gain support only at an indel
-            // anchor. Include the anchor itself and the full span of each deletion.
-            uint64_t support = e.ins + e.del;
-            bool multiple_reads = !e.sole_indel_read;
+            const double single_min = std::max<double>(cfg.min_indel_reads, 0.65 * cfg.min_indel_af * c.depth);
+            bool fired = (e.ins >= single_min || e.del >= single_min);
             int first = pos;
             int64_t last = int64_t(pos) + 1 + e.deletion_span;
-            for (int i = previous_anchor; i >= std::max(from, pos - 6); --i) {
-                const auto& prev = pile.details[pile.sites[i - pile.begin].extra];
-                if (!prev.ins && !prev.del) continue;
-                support += prev.ins + prev.del;
-                multiple_reads |= prev.sole_indel_read != e.sole_indel_read;
-                first = i;
-                last = std::max(last, int64_t(i) + 1 + prev.deletion_span);
+            if (!fired && homopolymer(ref, pos, 4)) {
+                uint64_t support = e.ins + e.del;
+                bool multiple_reads = !e.sole_indel_read;
+                for (int i = previous_anchor; i >= std::max(from, pos - 4); --i) {
+                    const auto& prev = pile.details[pile.sites[i - pile.begin].extra];
+                    if (!prev.ins && !prev.del) continue;
+                    support += prev.ins + prev.del;
+                    multiple_reads |= prev.sole_indel_read != e.sole_indel_read;
+                    first = i;
+                    last = std::max(last, int64_t(i) + 1 + prev.deletion_span);
+                }
+                const double win_min = std::max<double>(std::max(3, cfg.min_indel_reads), 0.70 * cfg.min_indel_af * c.depth);
+                fired = multiple_reads && support >= win_min;
             }
             previous_anchor = pos;
-            const double minimum = std::max<double>(cfg.min_indel_reads, 0.55 * cfg.min_indel_af * c.depth);
-            if (multiple_reads && support >= minimum)
+            if (fired)
                 trigger(triggers, ref, cfg, first, std::min<int64_t>(ref.length(), last), true);
         }
         if (in_scan && e.soft >= 3 && e.soft >= 0.12 * c.depth)
@@ -430,8 +435,8 @@ TilePileupResult scan_tile_pileup(const RefContig& ref, const TileReads& tile,
         if (!in_scan || n < cfg.min_alt_reads || af < 0.75 * cfg.min_snp_af) continue;
         if (!candidates.empty() && pos - candidates.back().pos <= 35) {
             trigger(triggers, ref, cfg, candidates.back().pos, pos + 1);
-        } else if (near || c.mq0 || c.mq_sum < 20u * c.depth || homopolymer(ref, pos, 5) ||
-                   (short_reads && af >= 0.72 && af <= 0.94) ||
+        } else if (near || homopolymer(ref, pos, 5) ||
+                   (short_reads && (c.mq_sum < 18u * c.depth || (af >= 0.72 && af <= 0.94))) ||
                    (!short_reads && ((af >= 0.14 && af <= 0.35) || (af >= 0.65 && af <= 0.85)))) {
             trigger(triggers, ref, cfg, pos, pos + 1);
         }
