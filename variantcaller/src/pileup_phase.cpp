@@ -423,11 +423,11 @@ TilePileupResult scan_tile_pileup(const RefContig& ref, const TileReads& tile,
         bool second = e.count(b) >= cfg.min_alt_reads && e.count(b) >= c.depth * cfg.min_snp_af * 0.75;
         Snp snp{pos, a, second ? b : -1, af};
         int near = pile.near_indel[pos - pile.begin];
-        if (!short_reads && pos >= tile.fetch_start && pos < tile.fetch_end && c.depth >= 6 &&
+        if (!short_reads && pos >= tile.fetch_start && pos < tile.fetch_end && c.depth >= 5 &&
             af >= 0.22 && af <= 0.78 && !second && c.fwd + c.rev >= 2 &&
-            (c.depth < 10 || (e.fwd[a] && e.rev[a])) && c.mq_sum >= 15u * c.depth && near < 2) {
+            (c.depth < 10 || (e.fwd[a] && e.rev[a])) && c.mq_sum >= 12u * c.depth && near < 2) {
             auto gt = genotype(c, e, snp, plat, cfg);
-            if (gt.best == 1 && gt.gq >= 20) {
+            if (gt.best == 1 && gt.gq >= 18) {
                 result.phase_hets.push_back({pos, static_cast<uint8_t>(base_to_idx(ref.seq[pos])),
                                              static_cast<uint8_t>(a), static_cast<float>(gt.gq)});
             }
@@ -436,7 +436,7 @@ TilePileupResult scan_tile_pileup(const RefContig& ref, const TileReads& tile,
         if (!candidates.empty() && pos - candidates.back().pos <= 35) {
             trigger(triggers, ref, cfg, candidates.back().pos, pos + 1);
         } else if (near || homopolymer(ref, pos, 5) ||
-                   (short_reads && (c.mq_sum < 18u * c.depth || (af >= 0.72 && af <= 0.94))) ||
+                   (short_reads && c.mq_sum < 18u * c.depth) ||
                    (!short_reads && ((af >= 0.14 && af <= 0.35) || (af >= 0.65 && af <= 0.85)))) {
             trigger(triggers, ref, cfg, pos, pos + 1);
         }
@@ -578,7 +578,7 @@ void phase_long_reads(const RefContig&, TileReads& tile, const std::vector<Phase
             if (tag) {
                 if (!score[best]) continue;
                 double conf = double(score[best] - score[1 - best]) / (score[0] + score[1]);
-                bool strong_single = count[best] == 1 && !count[1 - best] && score[best] >= 25;
+                bool strong_single = count[best] == 1 && !count[1 - best] && score[best] >= 15;
                 if ((count[best] >= 2 && conf >= 0.50) || strong_single) {
                     tile.reads[r].hap_tag = 1 + best;
                     tile.reads[r].hap_conf = static_cast<float>(conf);

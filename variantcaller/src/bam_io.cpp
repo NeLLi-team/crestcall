@@ -648,6 +648,7 @@ std::vector<TileReads> load_bam_all_tiles_streaming(
     std::vector<TileReads> tiles;
     if (tile_bounds.empty()) return tiles;
     int length = hdr.contigs.at(target_tid).length;
+    tiles.reserve(tile_bounds.size());
     for (auto [a, b] : tile_bounds) {
         int last = static_cast<int>(std::min<int64_t>(length, int64_t(b) + pad));
         tiles.push_back({a, b, std::max(0, a - pad), last, {}});

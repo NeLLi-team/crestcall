@@ -15,9 +15,18 @@
 #include <string_view>
 #include <tuple>
 
+#ifndef _OPENMP
+// The CLI uses its thread count only in the OpenMP loop directive.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
 #define main crestcall_main
 #include "main.cpp"
 #undef main
+#ifndef _OPENMP
+#pragma GCC diagnostic pop
+#endif
 
 namespace fixture {
 using namespace crestcall;
@@ -246,8 +255,10 @@ void test_io() {
             {{16384, 16422}, {16422, 33000}, {33000, 60000}, {60000, 82000}}, 1, p);
         assert(all.size() == 4 && all[0].reads.size() == 3 && all[1].reads.size() == 2);
         assert(all[2].reads.size() == 1 && all[2].reads.front().seq == multi.seq);
-        for (int threads : {1, 4}) {
+        for ([[maybe_unused]] int threads : {1, 4}) {
+#ifdef _OPENMP
             #pragma omp parallel for num_threads(threads)
+#endif
             for (size_t j = 0; j < all.size(); ++j) {
                 const auto& t = all[j];
                 auto got = load_bam_tile("part1_io.bam", hdr, idx, 1,
@@ -305,7 +316,8 @@ void mutate(TileReads& tile, int pos, int n, int first = 0, int offset = 1) {
 void test_indel_window() {
     auto ref = reference(900);
     ref.seq.replace(98, 16, 16, 'A');
-    ref.seq.replace(260, 20, "ATATATATATATATATATAT");
+    ref.seq.replace(260, 20, 20, 'T');
+    ref.seq.replace(600, 8, 8, 'C');
     auto t = reads_for(ref, 25);
     auto gap = [&](int id, int anchor, int len) {
         auto& r = t.reads[id];
@@ -317,14 +329,16 @@ void test_indel_window() {
                    make_cigar(ref.length() - cut + std::min(len, 0), CIGAR_M)};
     };
     gap(0, 100, 1);
-    gap(1, 106, 1);   // Inclusive endpoints of a seven-base window.
-    gap(2, 260, -12);
-    gap(3, 264, -2);  // Earlier deletion extends farther.
-    gap(4, 420, 1);
-    gap(5, 420, -1);  // Combined support at one anchor.
-    gap(6, 600, 1);
-    gap(7, 607, 1);   // One base too far apart.
-    auto& r = t.reads[8];
+    gap(1, 102, 1);
+    gap(2, 104, 1);   // Inclusive endpoints of a five-base homopolymer window.
+    gap(3, 260, -12);
+    gap(4, 262, -2);
+    gap(5, 264, -2);  // Earlier deletion extends farther.
+    for (int i = 6; i < 9; ++i) gap(i, 420, -1);
+    gap(9, 600, 1);
+    gap(10, 602, 1);
+    gap(11, 605, 1);  // One base too far apart.
+    auto& r = t.reads[12];
     r.seq.insert(731, "G");
     r.seq.erase(736, 1);
     r.cigar = {make_cigar(731, CIGAR_M), make_cigar(1, CIGAR_I), make_cigar(4, CIGAR_M),
@@ -333,36 +347,49 @@ void test_indel_window() {
         auto cfg = default_config(p);
         auto result = scan_tile_pileup(ref, t, p, cfg);
         const auto& a = result.active_regions;
-        assert(a.size() == 3);  // Two gaps on read 8 are only one supporting read.
-        assert(a[0].has_indel && a[0].has_homopolymer && a[0].core_start == 100 && a[0].core_end >= 107);
+        assert(a.size() == 3);
+        assert(a[0].has_indel && a[0].has_homopolymer && a[0].core_start == 100 && a[0].core_end >= 105);
         assert(a[1].has_indel && a[1].core_start == 260 && a[1].core_end >= 273);
         assert(a[2].has_indel && a[2].core_start == 420 && a[2].core_end >= 422);
-        cfg.min_indel_reads = 3;
+        cfg.min_indel_reads = 4;
         assert(scan_tile_pileup(ref, t, p, cfg).active_regions.empty());
     }
     t.reads.push_back(read(ref.seq, 0, 25));
+    t.reads.push_back(read(ref.seq, 0, 26));
     auto ont = scan_tile_pileup(ref, t, Platform::ONT, default_config(Platform::ONT));
     for (const auto& region : ont.active_regions) assert(region.core_start != 100);
+}
+
+void test_isolated_high_af_snp() {
+    auto ref = reference(150);
+    ref.seq.replace(73, 5, "GTACG");
+    auto t = reads_for(ref, 20);
+    mutate(t, 75, 17);
+    const auto p = Platform::Illumina;
+    auto result = scan_tile_pileup(ref, t, p, default_config(p));
+    assert(result.active_regions.empty() && result.fast_snp_calls.size() == 1);
+    const auto& v = result.fast_snp_calls.front();
+    assert(v.pos_1based == 76 && v.ad[0] == 3 && v.ad[1] == 17);
 }
 
 void test_snp_recovery() {
     auto ref = reference(300);
     ref.seq.replace(148, 5, "GTACG");
     auto t = reads_for(ref, 30);
-    mutate(t, 150, 28);
-    auto cfg = default_config(Platform::HiFi);
-    auto hom = scan_tile_pileup(ref, t, Platform::HiFi, cfg);
+    mutate(t, 150, 29);
+    auto hom = scan_tile_pileup(ref, t, Platform::HiFi, default_config(Platform::HiFi));
     assert(hom.fast_snp_calls.size() == 1 && hom.active_regions.empty());
     const auto& v = hom.fast_snp_calls.front();
-    assert(v.gt0 == 1 && v.gt1 == 1 && v.ad[0] == 2 && v.ad[1] == 28 && v.gq >= 25);
+    assert(v.gt0 == 1 && v.gt1 == 1 && v.ad[0] == 1 && v.ad[1] == 29 && v.gq >= 25);
 
-    // A single high-quality reference observation can flip a 13/14 ALT genotype.
-    auto marginal = reads_for(ref, 14);
-    mutate(marginal, 150, 13);
-    for (int i = 0; i < 13; ++i) marginal.reads[i].qual[150] = 12;
-    auto floored = scan_tile_pileup(ref, marginal, Platform::HiFi, cfg);
+    // Only Illumina uses a nonzero error floor for 1/1.
+    auto cfg = default_config(Platform::Illumina);
+    auto marginal = reads_for(ref, 13);
+    mutate(marginal, 150, 12);
+    for (int i = 0; i < 12; ++i) marginal.reads[i].qual[150] = 12;
+    auto floored = scan_tile_pileup(ref, marginal, Platform::Illumina, cfg);
     cfg.hom_error_floor = 0;
-    auto no_floor = scan_tile_pileup(ref, marginal, Platform::HiFi, cfg);
+    auto no_floor = scan_tile_pileup(ref, marginal, Platform::Illumina, cfg);
     assert(floored.fast_snp_calls.size() == 1 && floored.fast_snp_calls.front().gt0 == 1);
     assert(no_floor.fast_snp_calls.size() == 1 && no_floor.fast_snp_calls.front().gt0 == 0);
 
@@ -373,14 +400,16 @@ void test_snp_recovery() {
         assert(region.core_start == 150 && region.core_end == 151);
         assert(!region.has_indel && region.read_indices.size() == t.reads.size());
     };
-    check_assembly();  // 93% on short reads goes through assembly.
+    for (auto& r : t.reads) r.mapq = 17;
+    check_assembly();
     t = reads_for(ref, 30);
     mutate(t, 150, 15);
     for (auto& r : t.reads) r.mapq = 12;
     check_assembly();
-    for (auto& r : t.reads) r.mapq = 60;
+    for (auto& r : t.reads) r.mapq = 18;
     t.reads.back().mapq = 0;
-    check_assembly();
+    auto fast = scan_tile_pileup(ref, t, Platform::Illumina, default_config(Platform::Illumina));
+    assert(fast.active_regions.empty() && fast.fast_snp_calls.size() == 1);
 }
 
 void test_pileup() {
@@ -522,13 +551,18 @@ void test_phase_window() {
     };
     marker(t.fetch_start, 50, 11, 15);
     marker(30000, 7, 4, 60, false);
-    marker(40000, 20, 10, 14);
+    marker(34000, 4, 2, 60);  // Insufficient depth despite high-quality bases.
+    marker(35000, 5, 3, 22);  // GQ between 18 and 20.
+    marker(36000, 5, 3, 21);  // GQ below 18.
+    marker(40000, 20, 10, 12);
+    marker(41000, 20, 10, 11);
     marker(560000, 10, 6, 60, false);
     marker(t.fetch_end - 1, 50, 39, 15);
     auto scan = scan_tile_pileup(ref, t, Platform::HiFi, cfg);
-    assert(scan.phase_hets.size() == 3 && scan.active_regions.empty() && scan.fast_snp_calls.empty());
+    assert(scan.phase_hets.size() == 5 && scan.active_regions.empty() && scan.fast_snp_calls.empty());
     assert(scan.phase_hets[0].pos == t.fetch_start && scan.phase_hets[1].pos == 30000);
-    assert(scan.phase_hets[2].pos == t.fetch_end - 1);
+    assert(scan.phase_hets[2].pos == 35000 && scan.phase_hets[2].qual >= 18 && scan.phase_hets[2].qual < 20);
+    assert(scan.phase_hets[3].pos == 40000 && scan.phase_hets[4].pos == t.fetch_end - 1);
 
     // Time only phasing on a full padded tile with 30x coverage and one marker per kb.
     t.reads.clear();
@@ -552,6 +586,17 @@ void test_phase_window() {
     assert(t.reads.front().hap_tag != t.reads[1].hap_tag);
     for (const auto& r : t.reads) assert(r.hap_tag == t.reads[r.read_id % 2].hap_tag);
     std::cout << "500 kb tile phasing, " << hets.size() << " markers, " << elapsed.count() << " ms\n";
+}
+
+void test_single_het_tag() {
+    auto ref = reference(15000);
+    ref.seq[7500] = 'A';
+    for (auto p : {Platform::HiFi, Platform::ONT}) {
+        auto t = reads_for(ref, 1);
+        t.reads.front().qual[7500] = 18;
+        phase_long_reads(ref, t, {{7500, 0, 1, 40}}, p, default_config(p));
+        assert(t.reads.front().hap_tag != 0);
+    }
 }
 
 void test_phasing() {
@@ -622,8 +667,8 @@ void test_phasing() {
     blocks.reads.push_back(read(std::string(15, 'A'), 50, 10));
     blocks.reads.push_back(read(std::string(15, 'C'), 50, 11));
     blocks.reads.push_back(read(std::string(15, 'C'), 50, 12));
-    blocks.reads[10].mapq = 25;
-    blocks.reads[12].mapq = 24;
+    blocks.reads[10].mapq = 15;
+    blocks.reads[12].mapq = 14;
     blocks.reads[8].qual[5] = blocks.reads[8].qual[25] = 15;
     phase_long_reads(ref, blocks, markers, Platform::HiFi, default_config(Platform::HiFi));
     const auto& tagged = blocks.reads;
@@ -811,8 +856,10 @@ int main() {
     fixture::test_io();
     fixture::test_pileup();
     fixture::test_indel_window();
+    fixture::test_isolated_high_af_snp();
     fixture::test_snp_recovery();
     fixture::test_phase_window();
+    fixture::test_single_het_tag();
     fixture::test_phasing();
     fixture::test_main();
     std::cout << "Part 1 tests passed\n";
