@@ -895,6 +895,7 @@ private:
         } else {
             lo = std::max(0, d_lo);
             hi = std::min(m, d_hi);
+            if (lo > hi) return kUnreachable;
             for (int j = lo; j <= hi; ++j) prev[j] = {0.0f, kNegInf, kNegInf};
         }
         prev[lo - 1] = prev[hi + 1] = kDead;
