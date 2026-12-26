@@ -1,0 +1,706 @@
+// Behavioral tests for active-region evaluation, genotyping, and variant normalization.
+#include "common.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using namespace crestcall;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool ok, const std::string& what) {
+    ++g_checks;
+    if (!ok) {
+        ++g_failures;
+        std::printf("  FAIL: %s\n", what.c_str());
+    }
+}
+
+struct Rng {
+    uint64_t s;
+    uint64_t next() {
+        s += 0x9E3779B97F4A7C15ull;
+        uint64_t z = s;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    }
+    double uniform() { return static_cast<double>(next() >> 11) * 0x1.0p-53; }
+    int below(int n) { return static_cast<int>(next() % static_cast<uint64_t>(n)); }
+};
+
+// Random sequence without homopolymers longer than 2, so planted repeats are the only ones.
+std::string random_seq(Rng& rng, int n) {
+    std::string s;
+    while (static_cast<int>(s.size()) < n) {
+        const char c = "ACGT"[rng.below(4)];
+        if (s.size() >= 2 && s[s.size() - 1] == c && s[s.size() - 2] == c) continue;
+        s.push_back(c);
+    }
+    return s;
+}
+
+// Replace ref[pos, pos + del) by `ins` (0-based, not anchored).
+struct Edit {
+    int pos;
+    int del;
+    std::string ins;
+};
+
+// Haplotype sequence plus, for each base, its reference position (-1 when inserted).
+struct Hap {
+    std::string seq;
+    std::vector<int> rpos;
+};
+
+Hap make_hap(const std::string& ref, const std::vector<Edit>& edits) {
+    Hap h;
+    int cur = 0;
+    const auto copy_to = [&](int end) {
+        for (; cur < end; ++cur) {
+            h.seq.push_back(ref[static_cast<size_t>(cur)]);
+            h.rpos.push_back(cur);
+        }
+    };
+    for (const Edit& e : edits) {
+        copy_to(e.pos);
+        const bool mnp = static_cast<int>(e.ins.size()) == e.del;
+        for (size_t i = 0; i < e.ins.size(); ++i) {
+            h.seq.push_back(e.ins[i]);
+            h.rpos.push_back(mnp ? cur + static_cast<int>(i) : -1);
+        }
+        cur += e.del;
+    }
+    copy_to(static_cast<int>(ref.size()));
+    return h;
+}
+
+struct ReadSpec {
+    int start = 0;  // On the haplotype
+    int len = 150;
+    bool reverse = false;
+    uint8_t hp = 0;
+    int clip_near = 0;  // Soft-clip an end whose indel lies within this many bases of it
+    double sub_rate = 0.0;
+    uint8_t qual = 37;
+};
+
+BamRecord make_read(const Hap& hap, const ReadSpec& spec, Rng& rng) {
+    BamRecord r;
+    const int n = std::min(spec.len, static_cast<int>(hap.seq.size()) - spec.start);
+    r.seq = hap.seq.substr(static_cast<size_t>(spec.start), static_cast<size_t>(n));
+    r.qual.assign(static_cast<size_t>(n), spec.qual);
+    r.mapq = 60;
+    r.flag = spec.reverse ? 0x10 : 0;
+    r.hap_tag = spec.hp;
+    r.hap_conf = spec.hp ? 0.95f : 0.0f;
+    std::vector<int> rp(hap.rpos.begin() + spec.start, hap.rpos.begin() + spec.start + n);
+
+    // Emulate an aligner: the outermost bases before a nearby indel are clipped.
+    int lo = 0, hi = n;
+    while (rp[static_cast<size_t>(lo)] < 0) ++lo;
+    while (rp[static_cast<size_t>(hi - 1)] < 0) --hi;
+    for (int i = lo + 1; i < hi; ++i) {
+        const auto x = static_cast<size_t>(i);
+        const bool indel = rp[x] < 0 || rp[x - 1] < 0 || rp[x] != rp[x - 1] + 1;
+        if (indel && i < spec.clip_near && rp[x] >= 0) lo = i;
+    }
+    for (int i = hi - 1; i > lo; --i) {
+        const auto x = static_cast<size_t>(i);
+        const bool indel = rp[x] < 0 || rp[x - 1] < 0 || rp[x] != rp[x - 1] + 1;
+        if (indel && n - i < spec.clip_near && rp[x - 1] >= 0) hi = i;
+    }
+    r.left_clip = lo;
+    r.right_clip = n - hi;
+    r.pos = rp[static_cast<size_t>(lo)];
+    const auto push = [&](int len, uint32_t op) {
+        if (len <= 0) return;
+        if (!r.cigar.empty() && cigar_op(r.cigar.back()) == op) {
+            r.cigar.back() += static_cast<uint32_t>(len) << 4;
+        } else {
+            r.cigar.push_back(make_cigar(static_cast<uint32_t>(len), op));
+        }
+    };
+    push(lo, CIGAR_S);
+    int prev = r.pos - 1;
+    for (int i = lo; i < hi; ++i) {
+        const int p = rp[static_cast<size_t>(i)];
+        if (p < 0) {
+            push(1, CIGAR_I);
+            continue;
+        }
+        push(p - prev - 1, CIGAR_D);
+        push(1, CIGAR_M);
+        prev = p;
+    }
+    push(n - hi, CIGAR_S);
+    r.ref_end = prev + 1;
+    for (size_t i = 0; i < r.seq.size(); ++i) {
+        if (rng.uniform() < spec.sub_rate) {
+            r.seq[i] = "ACGT"[(base_to_idx(r.seq[i]) + 1 + rng.below(3)) % 4];
+            r.qual[i] = 15;
+        }
+    }
+    return r;
+}
+
+struct Scene {
+    RefContig ref;
+    TileReads tile;
+    ActiveRegion region;
+
+    void add(BamRecord r) {
+        r.read_id = static_cast<uint32_t>(tile.reads.size());
+        tile.reads.push_back(std::move(r));
+    }
+    void finish(int start, int end) {
+        region.start = start;
+        region.end = end;
+        region.core_start = start + 30;
+        region.core_end = end - 30;
+        region.read_indices.clear();
+        for (uint32_t i = 0; i < tile.reads.size(); ++i) {
+            const BamRecord& r = tile.reads[i];
+            region.has_softclip |= r.left_clip > 0 || r.right_clip > 0;
+            if (r.pos < end && r.ref_end > start) region.read_indices.push_back(i);
+        }
+    }
+    HaplotypeEval evaluate(Platform p) const { return evaluate_active_region(ref, tile, region, p, default_config(p)); }
+    std::vector<VariantRecord> call(Platform p) const {
+        return call_region_variants(ref, region, evaluate(p), p, default_config(p));
+    }
+};
+
+// Shotgun short reads at ~`depth` from two haplotypes.
+void add_illumina(Scene& sc, const Hap& a, const Hap& b, int lo, int hi, int depth, Rng& rng) {
+    const int n = depth * (hi - lo + 150) / 150;
+    for (int i = 0; i < n; ++i) {
+        const Hap& h = (i & 1) ? a : b;
+        ReadSpec s;
+        s.start = std::max(0, lo - 150 + rng.below(hi - lo + 150));
+        s.reverse = (i >> 1) & 1;
+        s.clip_near = 30;
+        s.sub_rate = 0.003;
+        sc.add(make_read(h, s, rng));
+    }
+}
+
+std::string show(const std::vector<VariantRecord>& v) {
+    std::string s = "[";
+    for (const VariantRecord& r : v) {
+        s += std::to_string(r.pos_1based) + " " + r.ref + ">" + r.alts[0] + (r.alts.size() > 1 ? "," + r.alts[1] : "") +
+             " " + std::to_string(r.gt0) + "/" + std::to_string(r.gt1) + " q" + std::to_string(static_cast<int>(r.qual)) +
+             " gq" + std::to_string(r.gq) + " ad" + std::to_string(r.ad[0]) + "," + std::to_string(r.ad[1]) + "," +
+             std::to_string(r.ad[2]) + "; ";
+    }
+    return s + "]";
+}
+
+struct Expected {
+    int pos;
+    std::string ref;
+    std::vector<std::string> alts;
+    int gt0, gt1;
+};
+
+void expect_calls(const std::string& name, const std::vector<VariantRecord>& got, std::vector<Expected> want) {
+    bool ok = got.size() == want.size();
+    for (size_t i = 0; ok && i < got.size(); ++i) {
+        const Expected& w = want[i];
+        ok = got[i].pos_1based == w.pos && got[i].ref == w.ref && got[i].alts == w.alts && got[i].gt0 == w.gt0 &&
+             got[i].gt1 == w.gt1 && got[i].is_pass && got[i].dp == got[i].ad[0] + got[i].ad[1] + got[i].ad[2];
+    }
+    check(ok, name + " got " + show(got));
+}
+
+// Expected normalized record for one edit, derived independently: try every placement of the
+// anchored alleles and keep the leftmost that yields the same haplotype.
+Expected leftmost(const std::string& ref, const Edit& e, int gt0, int gt1) {
+    if (e.del == static_cast<int>(e.ins.size())) return {e.pos + 1, ref.substr(static_cast<size_t>(e.pos), static_cast<size_t>(e.del)), {e.ins}, gt0, gt1};
+    const std::string target = make_hap(ref, {e}).seq;
+    const int grow = static_cast<int>(target.size()) - static_cast<int>(ref.size());
+    for (int p = std::max(1, e.pos - 60); p <= e.pos; ++p) {
+        const auto x = static_cast<size_t>(p);
+        const std::string ins = grow > 0 ? target.substr(x, static_cast<size_t>(grow)) : "";
+        const auto del = static_cast<size_t>(grow < 0 ? -grow : 0);
+        if (ref.substr(0, x) + ins + ref.substr(x + del) == target) {
+            return {p, ref.substr(x - 1, del + 1), {ref[x - 1] + ins}, gt0, gt1};
+        }
+    }
+    return {0, "", {}, 0, 0};
+}
+
+void test_illumina() {
+    std::puts("illumina");
+    for (uint64_t seed = 1; seed <= 12; ++seed) {
+        Rng rng{seed};
+        const std::string ref = random_seq(rng, 1000);
+        const int p = 500;
+        const auto x = static_cast<size_t>(p);
+        const std::string snp(1, "CGTA"[base_to_idx(ref[x])]);
+        const std::vector<std::pair<std::string, Edit>> cases = {
+            {"snp", {p, 1, snp}},
+            {"ins1", {p, 0, random_seq(rng, 1)}},
+            {"del1", {p, 1, ""}},
+            {"ins10", {p, 0, random_seq(rng, 10)}},
+            {"del10", {p, 10, ""}},
+            {"ins25", {p, 0, random_seq(rng, 25)}},
+            {"del25", {p, 25, ""}},
+            {"ins45", {p, 0, random_seq(rng, 45)}},
+            {"del45", {p, 45, ""}},
+        };
+        for (const auto& [name, edit] : cases) {
+            for (const bool hom : {false, true}) {
+                Scene sc;
+                sc.ref = {"chr20", ref};
+                const Hap alt = make_hap(ref, {edit}), wt = make_hap(ref, {});
+                const int end = p + std::max(edit.del, 1) + 40;
+                add_illumina(sc, alt, hom ? alt : wt, p - 40, end + static_cast<int>(edit.ins.size()), 36, rng);
+                sc.finish(p - 40, end);
+                expect_calls(name + (hom ? " hom" : " het") + " seed " + std::to_string(seed), sc.call(Platform::Illumina),
+                             {leftmost(ref, edit, hom ? 1 : 0, 1)});
+            }
+        }
+        // Clean reference: no calls.
+        Scene sc;
+        sc.ref = {"chr20", ref};
+        const Hap wt = make_hap(ref, {});
+        add_illumina(sc, wt, wt, p - 40, p + 60, 36, rng);
+        sc.finish(p - 40, p + 60);
+        expect_calls("hom-ref seed " + std::to_string(seed), sc.call(Platform::Illumina), {});
+    }
+}
+
+void test_illumina_complex() {
+    std::puts("illumina complex");
+    // Linked MNP + SNP + deletion on one haplotype.
+    Rng rng{77};
+    std::string ref = random_seq(rng, 1000);
+    ref.replace(495, 30, "GATCCATGCAGTCTGACTTGCATCAGGTAC");
+    const std::vector<Edit> edits = {{498, 2, "TG"}, {506, 7, ""}, {520, 1, "C"}};
+    const Hap alt = make_hap(ref, edits), wt = make_hap(ref, {});
+    std::vector<Expected> want = {{499, ref.substr(498, 1), {"T"}, 0, 1},
+                                  {500, ref.substr(499, 1), {"G"}, 0, 1},
+                                  leftmost(ref, edits[1], 0, 1),
+                                  {521, ref.substr(520, 1), {"C"}, 0, 1}};
+    Scene sc;
+    sc.ref = {"chr20", ref};
+    add_illumina(sc, alt, wt, 455, 560, 40, rng);
+    sc.finish(455, 560);
+    expect_calls("mnp+del het", sc.call(Platform::Illumina), want);
+
+    for (Expected& w : want) w.gt0 = 1;
+    Scene hom;
+    hom.ref = sc.ref;
+    add_illumina(hom, alt, alt, 455, 560, 40, rng);
+    hom.finish(455, 560);
+    expect_calls("mnp+del hom", hom.call(Platform::Illumina), want);
+
+    // Two SNPs in trans must come out as two separate hets.
+    Scene trans;
+    trans.ref = sc.ref;
+    add_illumina(trans, make_hap(ref, {{498, 1, "T"}}), make_hap(ref, {{520, 1, "C"}}), 455, 560, 40, rng);
+    trans.finish(455, 560);
+    expect_calls("snps in trans", trans.call(Platform::Illumina),
+                 {{499, ref.substr(498, 1), {"T"}, 0, 1}, {521, ref.substr(520, 1), {"C"}, 0, 1}});
+
+    // A wide region that no 150 bp read spans.
+    Scene wide;
+    wide.ref = sc.ref;
+    add_illumina(wide, make_hap(ref, {{420, 1, std::string(1, "CGTA"[base_to_idx(ref[420])])}, {580, 12, ""}}), wt, 380, 640, 40, rng);
+    wide.finish(380, 640);
+    expect_calls("wide region snp+del12", wide.call(Platform::Illumina),
+                 {{421, ref.substr(420, 1), {std::string(1, "CGTA"[base_to_idx(ref[420])])}, 0, 1}, leftmost(ref, {580, 12, ""}, 0, 1)});
+}
+
+// Long reads over an A10 tract. del1/del2: number of reads per 20 on HP1/HP2 with one A missing.
+Scene homopolymer_scene(Platform plat, const std::vector<int>& deleted_per_hp, bool phased, uint64_t seed) {
+    Rng rng{seed};
+    Scene sc;
+    std::string ref = random_seq(rng, 1200);
+    ref.replace(598, 14, "GCAAAAAAAAAACG");
+    sc.ref = {"chr20", ref};
+    const Hap wt = make_hap(ref, {}), del = make_hap(ref, {{600, 1, ""}});
+    for (size_t hp = 0; hp < 2; ++hp) {
+        for (int i = 0; i < 20; ++i) {
+            ReadSpec s;
+            s.start = 50 + rng.below(200);
+            s.len = 850;
+            s.reverse = i & 1;
+            s.hp = phased ? static_cast<uint8_t>(hp + 1) : 0;
+            s.sub_rate = plat == Platform::ONT ? 0.008 : 0.001;
+            s.qual = plat == Platform::ONT ? 25 : 35;
+            // Spread the deletions evenly over reads and strands.
+            const bool gone = (i * 7) % 20 < deleted_per_hp[hp];
+            sc.add(make_read(gone ? del : wt, s, rng));
+        }
+    }
+    sc.finish(560, 650);
+    return sc;
+}
+
+void test_homopolymer() {
+    std::puts("homopolymer");
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        const std::string tag = plat == Platform::HiFi ? "hifi" : "ont";
+        for (uint64_t seed = 1; seed <= 10; ++seed) {
+            const std::string at = " seed " + std::to_string(seed);
+            expect_calls(tag + " A10 25% stutter", homopolymer_scene(plat, {5, 5}, true, seed).call(plat), {});
+            expect_calls(tag + " A10 25% stutter unphased", homopolymer_scene(plat, {5, 5}, false, seed).call(plat), {});
+            expect_calls(tag + " A10 uneven stutter" + at, homopolymer_scene(plat, {7, 4}, true, seed).call(plat), {});
+            expect_calls(tag + " A10 het del" + at, homopolymer_scene(plat, {16, 3}, true, seed).call(plat), {{600, "CA", {"C"}, 0, 1}});
+            expect_calls(tag + " A10 het del, HP swapped" + at, homopolymer_scene(plat, {3, 16}, true, seed).call(plat), {{600, "CA", {"C"}, 0, 1}});
+            expect_calls(tag + " A10 hom del" + at, homopolymer_scene(plat, {18, 17}, true, seed).call(plat), {{600, "CA", {"C"}, 1, 1}});
+        }
+    }
+}
+
+void test_long_read_variants() {
+    std::puts("long reads");
+    for (const Platform plat : {Platform::HiFi, Platform::ONT}) {
+        for (uint64_t seed = 1; seed <= 6; ++seed) {
+            Rng rng{seed + 100};
+            const std::string ref = random_seq(rng, 1200);
+            const std::string snp(1, "CGTA"[base_to_idx(ref[590])]);
+            const std::vector<Edit> edits = {{590, 1, snp}, {610, 0, random_seq(rng, 30)}};
+            const Hap alt = make_hap(ref, edits), wt = make_hap(ref, {});
+            Scene sc;
+            sc.ref = {"chr20", ref};
+            for (int i = 0; i < 30; ++i) {
+                ReadSpec s;
+                s.start = rng.below(200);
+                s.len = 900;
+                s.reverse = (i >> 1) & 1;
+                s.hp = static_cast<uint8_t>(1 + (i & 1));
+                s.sub_rate = plat == Platform::ONT ? 0.01 : 0.001;
+                s.qual = plat == Platform::ONT ? 25 : 35;
+                sc.add(make_read((i & 1) ? alt : wt, s, rng));
+            }
+            sc.finish(550, 650);
+            expect_calls("long-read snp+ins30 seed " + std::to_string(seed), sc.call(plat),
+                         {{591, ref.substr(590, 1), {snp}, 0, 1}, leftmost(ref, edits[1], 0, 1)});
+        }
+    }
+}
+
+void test_compound_het() {
+    std::puts("compound het");
+    Rng rng{5};
+    std::string ref = random_seq(rng, 1000);
+    ref.replace(495, 14, "GATCGTACCTGAGC");  // Base 499 = 'G', deleted bases start at 500
+    const Hap del = make_hap(ref, {{500, 3, ""}}), ins = make_hap(ref, {{500, 0, "CC"}});
+    const std::vector<Expected> want = {{500, "GTAC", {"G", "GCCTAC"}, 1, 2}};
+    for (const Platform plat : {Platform::Illumina, Platform::HiFi, Platform::ONT}) {
+        Scene sc;
+        sc.ref = {"chr20", ref};
+        if (plat == Platform::Illumina) {
+            add_illumina(sc, del, ins, 460, 545, 40, rng);
+        } else {
+            for (int i = 0; i < 36; ++i) {
+                ReadSpec s;
+                s.start = rng.below(150);
+                s.len = 750;
+                s.reverse = (i >> 1) & 1;
+                s.hp = static_cast<uint8_t>(1 + (i & 1));
+                s.sub_rate = 0.002;
+                s.qual = 28;
+                sc.add(make_read((i & 1) ? ins : del, s, rng));
+            }
+        }
+        sc.finish(460, 545);
+        auto got = sc.call(plat);
+        // Allele order within a multiallelic record carries no meaning.
+        for (VariantRecord& v : got) {
+            if (v.alts.size() == 2 && v.alts[0].size() > v.alts[1].size()) {
+                std::swap(v.alts[0], v.alts[1]);
+                std::swap(v.ad[1], v.ad[2]);
+            }
+        }
+        expect_calls("compound del3/ins2 platform " + std::to_string(static_cast<int>(plat)), got, want);
+    }
+}
+
+void test_strand_bias() {
+    std::puts("strand bias");
+    Rng rng{9};
+    const std::string ref = random_seq(rng, 1000);
+    const Hap wt = make_hap(ref, {});
+    const std::string snp(1, "CGTA"[base_to_idx(ref[500])]);
+    for (const Edit& edit : {Edit{500, 1, snp}, Edit{500, 2, ""}}) {
+        const Hap alt = make_hap(ref, {edit});
+        for (const Platform plat : {Platform::Illumina, Platform::HiFi, Platform::ONT}) {
+            for (const bool biased : {true, false}) {
+                Scene sc;
+                sc.ref = {"chr20", ref};
+                for (int i = 0; i < 25; ++i) {
+                    ReadSpec s;
+                    s.start = 390 + rng.below(60);
+                    s.reverse = biased ? i >= 10 : (i & 1) != 0;
+                    s.qual = 30;
+                    sc.add(make_read(i < 10 ? alt : wt, s, rng));
+                }
+                sc.finish(460, 541);
+                std::vector<Expected> want;
+                if (!biased) want.push_back(leftmost(ref, edit, 0, 1));
+                expect_calls(std::string(biased ? "one-strand alt rejected" : "balanced alt kept") + " platform " +
+                                 std::to_string(static_cast<int>(plat)),
+                             sc.call(plat), want);
+            }
+        }
+    }
+}
+
+void test_evaluation_contract() {
+    std::puts("evaluation contract");
+    Rng rng{21};
+    const std::string ref = random_seq(rng, 1000);
+    const std::string snp(1, "CGTA"[base_to_idx(ref[500])]);
+    const Hap wt = make_hap(ref, {}), alt = make_hap(ref, {{500, 1, snp}});
+    Scene sc;
+    sc.ref = {"chr20", ref};
+    for (int i = 0; i < 400; ++i) {
+        ReadSpec s;
+        s.start = 100 + rng.below(80);
+        s.len = 700;
+        s.reverse = i % 4 == 0;
+        s.hp = static_cast<uint8_t>(1 + (i & 1));
+        BamRecord r = make_read((i & 1) ? alt : wt, s, rng);
+        if (i % 10 == 9) r.mapq = 0;
+        sc.add(std::move(r));
+    }
+    sc.finish(460, 541);
+    const CallConfig cfg = default_config(Platform::HiFi);
+    const HaplotypeEval ev = sc.evaluate(Platform::HiFi);
+    check(ev.haplotypes[0] == ref.substr(460, 81), "haplotype 0 is the reference window");
+    check(ev.total_depth == 400 && ev.mq0_count == 40, "depth and MQ0 counts");
+    check(static_cast<int>(ev.reads.size()) == cfg.max_region_depth, "downsampled to the depth cap");
+    check(ev.log_liks.size() == ev.reads.size() * ev.haplotypes.size(), "likelihood matrix shape");
+    int rev = 0, hp1 = 0;
+    for (const ReadEvalMeta& m : ev.reads) {
+        rev += m.is_reverse;
+        hp1 += m.hap_tag == 1;
+        check(m.mapq >= cfg.min_mapq && m.weight > 0.99f && m.spans_region, "sampled read metadata");
+    }
+    // Among usable reads, 5/9 are HP1 and 5/18 are reverse.
+    check(std::abs(hp1 - 40) <= 2 && std::abs(rev - 20) <= 3, "HP and strand proportions preserved");
+    check(sc.evaluate(Platform::HiFi).log_liks == ev.log_liks, "evaluation is deterministic");
+}
+
+// The banded, trimmed forward pass must agree with a plain full-matrix forward in double precision.
+void test_likelihoods_match_reference_forward() {
+    std::puts("likelihood oracle");
+    Rng rng{33};
+    std::string ref = random_seq(rng, 600);
+    const Hap alt = make_hap(ref, {{300, 4, ""}}), wt = make_hap(ref, {});
+    Scene sc;
+    sc.ref = {"chr20", ref};
+    for (int i = 0; i < 24; ++i) {
+        ReadSpec s;
+        s.start = 10 + rng.below(100);
+        s.len = 450;
+        s.reverse = i & 1;
+        s.sub_rate = 0.01;
+        s.qual = 25;
+        sc.add(make_read((i & 2) ? alt : wt, s, rng));
+    }
+    sc.finish(260, 345);
+    const Platform plat = Platform::HiFi;
+    const CallConfig cfg = default_config(plat);
+    const HaplotypeEval ev = sc.evaluate(plat);
+    check(ev.haplotypes.size() >= 2, "alternative haplotype found");
+    double worst = 0.0;
+    for (size_t r = 0; r < ev.reads.size(); ++r) {
+        // Re-derive the spanning slice: reads carry at most the one 4 bp deletion.
+        const BamRecord& rec = sc.tile.reads[ev.reads[r].tile_read_idx];
+        const bool has_del = rec.cigar.size() > 1;
+        const auto beg = static_cast<size_t>(260 - rec.pos);
+        const size_t len = has_del ? 81 : 85;
+        for (size_t h = 0; h < ev.haplotypes.size(); ++h) {
+            const std::string& hap = ev.haplotypes[h];
+            const size_t m = hap.size();
+            // No repeats above 2 bp except short dinucleotides, so the gap rate is the base rate.
+            const double p = cfg.hp_gap_open_base, x = cfg.gap_extend;
+            std::vector<std::vector<double>> M(len + 1, std::vector<double>(m + 1, 0.0)), I = M, D = M;
+            M[0][0] = 1.0;
+            for (size_t j = 1; j <= m; ++j) D[0][j] = M[0][j - 1] * p + D[0][j - 1] * x;
+            for (size_t i = 1; i <= len; ++i) {
+                const double eps = std::max(1e-4, std::pow(10.0, -std::min<int>(rec.qual[beg + i - 1], 40) / 10.0));
+                I[i][0] = 0.25 * (M[i - 1][0] * p + I[i - 1][0] * x);
+                for (size_t j = 1; j <= m; ++j) {
+                    const double e = rec.seq[beg + i - 1] == hap[j - 1] ? 1.0 - eps : eps / 3.0;
+                    M[i][j] = e * (M[i - 1][j - 1] * (1.0 - 2.0 * p) + (I[i - 1][j - 1] + D[i - 1][j - 1]) * (1.0 - x));
+                    I[i][j] = 0.25 * (M[i - 1][j] * p + I[i - 1][j] * x);
+                    D[i][j] = M[i][j - 1] * p + D[i][j - 1] * x;
+                }
+            }
+            const double want = std::log(M[len][m] + I[len][m] + D[len][m]);
+            worst = std::max(worst, std::abs(want - ev.log_liks[r * ev.haplotypes.size() + h]));
+        }
+    }
+    std::printf("  max |fast - full| = %.4f nats\n", worst);
+    check(worst < 0.1, "max |fast - full| = " + std::to_string(worst) + " nats");
+}
+
+void test_normalize() {
+    std::puts("normalize_variant");
+    const RefContig ref{"c", "GGCAAAAATTCACACACAGTGCTTTT"};
+    //                        1234567890123456789012345 6
+    const auto run = [&](int pos, std::string r, std::vector<std::string> alts) {
+        VariantRecord v;
+        v.pos_1based = pos;
+        v.ref = std::move(r);
+        v.alts = std::move(alts);
+        normalize_variant(ref, v);
+        return v;
+    };
+    const auto is = [&](const std::string& name, const VariantRecord& v, int pos, const std::string& r,
+                        const std::vector<std::string>& alts) {
+        check(v.is_pass && v.pos_1based == pos && v.ref == r && v.alts == alts,
+              name + " got " + std::to_string(v.pos_1based) + " " + v.ref + ">" + v.alts[0]);
+    };
+    is("homopolymer deletion", run(7, "AA", {"A"}), 3, "CA", {"C"});
+    is("homopolymer insertion", run(8, "A", {"AAA"}), 3, "C", {"CAA"});
+    is("dinucleotide deletion", run(17, "CAG", {"G"}), 10, "TCA", {"T"});
+    is("dinucleotide insertion", run(18, "A", {"ACA"}), 10, "T", {"TCA"});
+    is("lowercase input", run(7, "aa", {"a"}), 3, "CA", {"C"});
+    is("padded snp", run(10, "TCA", {"TGA"}), 11, "C", {"G"});
+    is("multiallelic trims shared flanks", run(9, "TTCA", {"TTGA", "TTTA"}), 11, "C", {"G", "T"});
+    is("multiallelic indel", run(6, "AAA", {"AA", "AAAA"}), 3, "CA", {"C", "CAA"});
+    is("multiallelic keeps needed context", run(10, "TCA", {"T", "TCG"}), 10, "TCA", {"T", "TCG"});
+    is("deletion at contig start", run(1, "GG", {"G"}), 1, "GG", {"G"});
+    is("shift stops at contig start", run(2, "GC", {"C"}), 1, "GG", {"G"});
+    is("insertion at contig start", run(1, "G", {"GG"}), 1, "G", {"GG"});
+    check(!run(5, "C", {"G"}).is_pass, "reference mismatch flagged");
+    check(!run(3, "C", {"C"}).is_pass, "alt equal to ref flagged");
+    check(!run(3, "C", {"G", "G"}).is_pass, "duplicate alts flagged");
+    check(!run(26, "TT", {"T"}).is_pass, "allele past the contig end flagged");
+}
+
+void test_edges() {
+    std::puts("edges");
+    Rng rng{55};
+    const std::string ref = random_seq(rng, 400);
+    const auto swap_base = [&](int p) { return std::string(1, "CGTA"[base_to_idx(ref[static_cast<size_t>(p)])]); };
+    const Hap wt = make_hap(ref, {});
+    // Windows that touch both contig ends, with a variant close to each edge.
+    for (const auto& [lo, hi, edit] : {std::tuple{0, 90, Edit{8, 1, swap_base(8)}}, std::tuple{0, 90, Edit{12, 2, ""}},
+                                       std::tuple{310, 400, Edit{391, 1, swap_base(391)}}, std::tuple{310, 400, Edit{386, 2, ""}}}) {
+        const Hap alt = make_hap(ref, {edit});
+        for (const Platform plat : {Platform::Illumina, Platform::HiFi, Platform::ONT}) {
+            Scene sc;
+            sc.ref = {"chr20", ref};
+            for (int i = 0; i < 40; ++i) {
+                const Hap& h = (i & 1) ? alt : wt;
+                ReadSpec s;
+                s.start = lo == 0 ? 0 : static_cast<int>(h.seq.size()) - 150;
+                s.reverse = (i >> 1) & 1;
+                sc.add(make_read(h, s, rng));
+            }
+            sc.finish(lo, hi);
+            expect_calls("contig edge " + std::to_string(edit.pos), sc.call(plat), {leftmost(ref, edit, 0, 1)});
+        }
+    }
+    // No usable reads, and MQ0-only reads.
+    Scene empty;
+    empty.ref = {"chr20", ref};
+    empty.finish(100, 200);
+    expect_calls("no reads", empty.call(Platform::Illumina), {});
+    const Hap alt = make_hap(ref, {{150, 1, swap_base(150)}});
+    for (int i = 0; i < 30; ++i) {
+        ReadSpec s;
+        s.start = 40 + i;
+        BamRecord r = make_read(alt, s, rng);
+        r.mapq = 0;
+        empty.add(std::move(r));
+    }
+    empty.finish(100, 200);
+    expect_calls("MQ0-only reads", empty.call(Platform::Illumina), {});
+    // Mostly MQ0 depth vetoes the site even when a few unique reads support it.
+    for (size_t i = 0; i < 12; ++i) empty.tile.reads[i].mapq = 60;
+    expect_calls("60% MQ0", empty.call(Platform::Illumina), {});
+    for (BamRecord& r : empty.tile.reads) r.mapq = 60;
+    expect_calls("same reads, unique", empty.call(Platform::Illumina), {leftmost(ref, {150, 1, swap_base(150)}, 1, 1)});
+}
+
+void benchmark() {
+    std::puts("benchmark");
+    Rng rng{1234};
+    for (const Platform plat : {Platform::Illumina, Platform::HiFi, Platform::ONT}) {
+        std::vector<Scene> scenes(200);
+        for (size_t i = 0; i < scenes.size(); ++i) {
+            Scene& sc = scenes[i];
+            const std::string ref = random_seq(rng, 1000);
+            sc.ref = {"chr20", ref};
+            const auto snp = [&](int p) { return Edit{p, 1, std::string(1, "CGTA"[base_to_idx(ref[static_cast<size_t>(p)])])}; };
+            const Hap a = make_hap(ref, {snp(483), {506, i % 2 ? 6 : 0, i % 2 ? "" : "GATTC"}});
+            const Hap b = make_hap(ref, {snp(494), snp(518)});
+            if (plat == Platform::Illumina) {
+                add_illumina(sc, a, b, 450, 550, 40, rng);
+            } else {
+                for (int r = 0; r < 40; ++r) {
+                    ReadSpec s;
+                    s.start = rng.below(150);
+                    s.len = 800;
+                    s.reverse = (r >> 1) & 1;
+                    s.hp = static_cast<uint8_t>(1 + (r & 1));
+                    s.sub_rate = plat == Platform::ONT ? 0.01 : 0.001;
+                    s.qual = plat == Platform::ONT ? 25 : 35;
+                    sc.add(make_read((r & 1) ? a : b, s, rng));
+                }
+            }
+            sc.finish(450, 550);
+        }
+        CallConfig cfg = default_config(plat);
+        cfg.max_haplotypes = 6;
+        size_t calls = 0, haps = 0;
+        double best = 1e9, eval_ms = 0.0;
+        for (int rep = 0; rep < 5; ++rep) {
+            calls = haps = 0;
+            double ms_eval = 0.0;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (const Scene& sc : scenes) {
+                const auto t1 = std::chrono::steady_clock::now();
+                const HaplotypeEval ev = evaluate_active_region(sc.ref, sc.tile, sc.region, plat, cfg);
+                ms_eval += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+                haps += ev.haplotypes.size();
+                calls += call_region_variants(sc.ref, sc.region, ev, plat, cfg).size();
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ms < best) {
+                best = ms;
+                eval_ms = ms_eval;
+            }
+        }
+        std::printf("  platform %d: 200 regions in %.1f ms (evaluate %.1f, genotype %.1f), %.1f haplotypes/region, %zu calls\n",
+                    static_cast<int>(plat), best, eval_ms, best - eval_ms, static_cast<double>(haps) / 200.0, calls);
+        check(calls == 800, "four calls per region");
+        check(haps == 1200, "six haplotypes per region");
+        check(best < 100.0, "200 regions under 100 ms");
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_normalize();
+    test_evaluation_contract();
+    test_likelihoods_match_reference_forward();
+    test_illumina();
+    test_illumina_complex();
+    test_homopolymer();
+    test_long_read_variants();
+    test_compound_het();
+    test_strand_bias();
+    test_edges();
+    benchmark();
+    std::printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
