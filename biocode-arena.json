@@ -9,7 +9,7 @@
     },
     {
       "model": "claude-opus-5-6",
-      "effort": "xhigh"
+      "effort": "high"
     }
   ],
   "harness": {
@@ -18,12 +18,91 @@
   },
   "development": {
     "budget_s": 7200,
-    "used_s": 0,
+    "used_s": 5400,
     "network": "none",
     "data": "synthetic diploid Illumina/HiFi/ONT BAM fixtures and local public benchmark aggregate metrics"
   },
   "license": "MIT",
   "device": "cpu",
   "upstream": null,
-  "summary": "Fast C++23/OpenMP multi-platform germline variant caller with parallel BAI BGZF decoding, long-read haplotagging, local multi-k haplotype assembly, homopolymer-aware banded Pair-HMM, and phase-informed diploid genotyping"
+  "summary": "Fast C++23/OpenMP multi-platform germline variant caller with parallel BAI BGZF decoding, long-read haplotagging, local multi-k haplotype assembly, homopolymer-aware banded Pair-HMM, and phase-informed diploid genotyping",
+  "artifact_sha256": "7df81239de952c8ab909638298c98890821d638e80b95f216dbc49c25ec392c0",
+  "self_test": {
+    "nbb_commit": "0aea76627c79e84dc0b2b79fdaf2eb5a040cf365",
+    "checked_at": "2026-12-26T11:10:12+00:00",
+    "resource_class": "8c-64g@local",
+    "cpu_model": "AMD Ryzen Threadripper PRO 5975WX 32-Cores",
+    "enforced": true,
+    "artifact_sha256": "7df81239de952c8ab909638298c98890821d638e80b95f216dbc49c25ec392c0",
+    "data_manifests": {
+      "variantcalling": "b8146133a749161b5887c203b91473c45e8d4307780d6e352ce93296f0fe2373"
+    },
+    "quality": 95.48591650051307,
+    "configuration_exclusions": [],
+    "datasets": {
+      "chr20-illumina-hg001-easy": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9980098373282753,
+        "wall_s": 4.065,
+        "peak_gb": 0.6073188781738281
+      },
+      "chr20-illumina-hg002-medium": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9862808739026788,
+        "wall_s": 3.901,
+        "peak_gb": 0.5987052917480469
+      },
+      "chr20-illumina-hg005-hard": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9688314799101949,
+        "wall_s": 3.581,
+        "peak_gb": 0.5550460815429688
+      },
+      "chr20-hifi-hg001-medium": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9645099113606876,
+        "wall_s": 9.265,
+        "peak_gb": 0.7695960998535156
+      },
+      "chr20-hifi-hg002-hard": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9778639362665347,
+        "wall_s": 6.301,
+        "peak_gb": 0.7734909057617188
+      },
+      "chr20-hifi-hg005-easy": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9932384008912839,
+        "wall_s": 7.521,
+        "peak_gb": 0.7085990905761719
+      },
+      "chr20-ont-hg001-hard": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.8745099706498567,
+        "wall_s": 9.564,
+        "peak_gb": 0.9089622497558594
+      },
+      "chr20-ont-hg002-easy": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9964332084308694,
+        "wall_s": 9.896,
+        "peak_gb": 0.9058036804199219
+      },
+      "chr20-ont-hg005-medium": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9594962755846244,
+        "wall_s": 8.839,
+        "peak_gb": 0.8577156066894531
+      }
+    }
+  }
 }
