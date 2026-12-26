@@ -1,0 +1,3 @@
+variantcaller/bin/
+*.o
+/tmp/
